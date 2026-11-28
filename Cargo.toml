@@ -51,7 +51,8 @@ time = { version = ">=0.3.47", default-features = false }
 
 # Composition framework dependencies
 toml = "=0.8.2"
-# Module KV uses heed3 by default. `sled` and `redb` are optional features. Do not pull rocksdb.
+# Module KV uses heed3. Bitcoin Core import comes through the node feature's rocksdb flag.
+# `sled` and `redb` stay optional.
 blvm-node = { version = ">=0.1, <1", optional = true, default-features = false }
 tokio = { version = "=1.54.1", features = ["rt", "macros", "sync", "fs"] }
 tracing = "0.1"
@@ -85,8 +86,8 @@ blvm-secp256k1 = { path = "../blvm-secp256k1" }
 default = ["node"]
 registry = ["dep:reqwest", "dep:flate2", "dep:tar"]
 git = ["dep:git2"]
-# Same product features as the blvm binary default. Heed3 is the only database.
-# Redb, sled, and nix stay available as their own features.
+# Same product features as the blvm binary default. Heed3 is the chain database.
+# RocksDB is on for Bitcoin Core import. Redb, sled, and nix stay their own features.
 node = [
     "dep:blvm-node",
     "blvm-node/heed3",
@@ -100,6 +101,7 @@ node = [
     "blvm-node/dandelion",
     "blvm-node/sigop",
     "blvm-node/rest-api",
+    "blvm-node/rocksdb",
 ]
 sled = ["blvm-node/sled"]
 redb = ["blvm-node/redb"]
