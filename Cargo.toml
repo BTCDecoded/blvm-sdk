@@ -94,8 +94,6 @@ node = [
     "blvm-node/libc",
     "blvm-node/production",
     "blvm-node/jemalloc",
-    "blvm-node/module-encryption",
-    "blvm-node/module-bootstrap",
     "blvm-node/utxo-commitments",
     "blvm-node/protocol-verification",
     "blvm-node/iroh",
