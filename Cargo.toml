@@ -93,7 +93,7 @@ node = [
     "blvm-node/sysinfo",
     "blvm-node/libc",
     "blvm-node/production",
-    "blvm-node/governance",
+    "blvm-node/jemalloc",
     "blvm-node/utxo-commitments",
     "blvm-node/protocol-verification",
     "blvm-node/iroh",
