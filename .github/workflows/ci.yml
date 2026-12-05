@@ -38,7 +38,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
-  CARGO_INCREMENTAL: '1'
+  # sccache refuses to wrap rustc when this is 1.
+  CARGO_INCREMENTAL: "0"
   # Linker flags set per-run in setup (mold / working lld / default bfd). Do not hardcode -fuse-ld=lld:
   # stale lld packages (e.g. libLLVM.so.19.1) break cargo install and all builds on upgraded runners.
 
