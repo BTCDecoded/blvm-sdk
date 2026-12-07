@@ -17,7 +17,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("node", "w
 
 [dependencies]
 # Governance cryptography (Bitcoin-compatible)
-blvm-secp256k1 = { version = ">=0.1, <1" }  # Pure-Rust crypto (replaces crates.io secp256k1)
+blvm-secp256k1 = { version = "0.1" }  # Pure-Rust crypto (replaces crates.io secp256k1)
 sha2 = "=0.10.9"  # SHA256 for checksums, SHA512 for seed derivation
 hmac = "=0.12.1"
 ripemd = "=0.1.3"
@@ -53,7 +53,7 @@ time = { version = ">=0.3.47", default-features = false }
 toml = "=0.8.2"
 # Module KV uses heed3. Bitcoin Core import comes through the node feature's rocksdb flag.
 # `sled` and `redb` stay optional.
-blvm-node = { version = ">=0.1, <1", optional = true, default-features = false }
+blvm-node = { version = "0.1", optional = true, default-features = false }
 tokio = { version = "=1.54.1", features = ["rt", "macros", "sync", "fs"] }
 tracing = "0.1"
 reqwest = { version = "0.12", features = ["json", "blocking"], optional = true }
@@ -115,7 +115,7 @@ wasm-modules = ["dep:wasmtime", "node", "blvm-node/wasm-modules", "blvm-node/red
 criterion = "=0.5.1"  # Benchmarking
 tempfile = "=3.8.1"  # Temporary files for tests
 async-trait = "=0.1.75"
-blvm-protocol = { version = ">=0.1, <1" }
+blvm-protocol = { version = "0.1" }
 
 [[example]]
 name = "hello-module"
