@@ -53,6 +53,7 @@ time = { version = ">=0.3.47", default-features = false }
 toml = "=0.8.2"
 # Module KV uses heed3. Bitcoin Core import comes through the node feature's rocksdb flag.
 # `sled` and `redb` stay optional.
+# Caret 0.3 matches published blvm-node 0.3.1. The release job replaces this with the exact crates.io version.
 blvm-node = { version = "0.3", optional = true, default-features = false }
 tokio = { version = "=1.54.1", features = ["rt", "macros", "sync", "fs"] }
 tracing = "0.1"
