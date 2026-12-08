@@ -40,6 +40,11 @@ env:
   RUST_BACKTRACE: '1'
   # sccache refuses to wrap rustc when this is 1.
   CARGO_INCREMENTAL: "0"
+  # This host has 32 cores. An uncapped release build was SIGKILLed (exit 137)
+  # while publishing blvm-node. librocksdb-sys reads NUM_JOBS, not CARGO_BUILD_JOBS.
+  # Override both with the repo variable BLVM_CARGO_BUILD_JOBS.
+  CARGO_BUILD_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '2' }}
+  NUM_JOBS: ${{ vars.BLVM_CARGO_BUILD_JOBS || '4' }}
   # Linker flags set per-run in setup (mold / working lld / default bfd). Do not hardcode -fuse-ld=lld:
   # stale lld packages (e.g. libLLVM.so.19.1) break cargo install and all builds on upgraded runners.
 
