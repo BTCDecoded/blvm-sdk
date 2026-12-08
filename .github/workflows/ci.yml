@@ -155,20 +155,11 @@ jobs:
         id: linker
         run: |
           set -euo pipefail
-          RF=""
-          if command -v mold >/dev/null 2>&1 && mold --version >/dev/null 2>&1; then
-            RF="-C link-arg=-fuse-ld=mold"
-            echo "✅ Using mold linker"
-          elif command -v ld.lld >/dev/null 2>&1 && ld.lld --version >/dev/null 2>&1; then
-            RF="-C link-arg=-fuse-ld=lld"
-            echo "✅ Using lld linker"
-          else
-            echo "⚠️ mold/lld unavailable or broken (e.g. libLLVM.so mismatch); using default bfd linker"
-            if command -v pacman >/dev/null 2>&1; then
-              echo "Hint: on Arch runners: sudo pacman -S --needed lld llvm-libs"
-            fi
-          fi
-          echo "rustflags=$RF" >> "$GITHUB_OUTPUT"
+          # Do not export a linker flag from this runner. Clippy on thoth-builds
+          # received -fuse-ld=mold from zeus and failed with "cannot find ld".
+          # Each job uses the default linker on the host that actually compiles.
+          echo "rustflags=" >> "$GITHUB_OUTPUT"
+          echo "Using the default linker on each job's own runner"
 
   test:
     name: Test
