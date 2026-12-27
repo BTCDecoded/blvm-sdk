@@ -67,6 +67,7 @@ impl Multisig {
     }
 
     /// Collect valid signatures and return their indices
+    /// Decision: docs/decisions/multisig-counts-each-key-once.md
     pub fn collect_valid_signatures(
         &self,
         message: &[u8],

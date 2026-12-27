@@ -74,6 +74,8 @@ impl NestedMultisig {
     /// 1. Group signatures by team
     /// 2. Count team approvals (maintainers_per_team_required per team)
     /// 3. Count inter-team approvals (teams_required)
+    ///
+    /// Decision: docs/decisions/nested-binds-signature-to-github.md
     pub fn verify(
         &self,
         message: &[u8],
@@ -99,6 +101,7 @@ impl NestedMultisig {
 
         for team in &self.teams {
             // Verify signatures for this team. Each maintainer counts once.
+            // Decision: docs/decisions/nested-maintainer-counts-once.md
             let mut valid_sigs = 0;
             let mut seen_maintainers = std::collections::HashSet::new();
             if let Some(sigs) = team_signatures.get(&team.id) {
@@ -122,6 +125,7 @@ impl NestedMultisig {
             if team_approved {
                 teams_approved += 1;
                 total_maintainers_approved += valid_sigs;
+                // Decision: docs/decisions/nested-counts-maintainers-from-approved-teams.md
             }
 
             team_details.push(TeamApprovalStatus {

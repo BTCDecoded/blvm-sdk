@@ -51,6 +51,7 @@ impl fmt::Display for Signature {
 }
 
 /// Sign a message with a 32-byte secret key (SHA-256 hash, RFC 6979 nonce).
+/// Decision: docs/decisions/sign-message-hashes-raw-bytes.md
 pub fn sign_message(secret_key: &[u8; 32], message: &[u8]) -> GovernanceResult<Signature> {
     let hash: [u8; 32] = sha2::Sha256::digest(message).into();
     let compact = ecdsa_sign_compact_rfc6979(&hash, secret_key)

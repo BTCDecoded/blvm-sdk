@@ -169,6 +169,7 @@ fn sign_binary(
     let file_hash = hex::encode(hasher.finalize());
 
     // Create message to sign: binary_type:file_hash:version:commit
+    // Decision: docs/decisions/binary-sign-message-is-tagged-hash.md
     let mut message_parts = vec![
         "binary".to_string(),
         binary_type.to_string(),
