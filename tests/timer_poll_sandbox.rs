@@ -86,6 +86,7 @@ async fn upstream_poll_example_runs_in_the_module_sandbox() {
         .stderr(std::process::Stdio::piped());
     landlock.arm_std(&mut command);
     let mut child = command.spawn().expect("spawn example");
+    ipc.record_module_pid(&module_id, child.id());
     sandbox
         .apply_limits(Some(child.id()))
         .expect("resource limits");
