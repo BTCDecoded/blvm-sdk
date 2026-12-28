@@ -277,6 +277,7 @@ pub fn timer_failure(correlation_id: u64, err: &str) -> InvocationResultMessage 
 /// The 30 second tick that replaces `sleep` inside `select!`.
 ///
 /// `FixedRate` plus `Overlap::Skip`. An event does not reset the interval.
+/// See `docs/TIMERS.md`.
 pub fn sdk_tick_spec() -> TimerSpec {
     let mut spec = monotonic_interval(Duration::from_secs(30), Pacing::FixedRate);
     spec.first = First::Delay(Duration::from_secs(30));
