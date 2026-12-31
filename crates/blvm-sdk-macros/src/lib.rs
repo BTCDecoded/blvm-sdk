@@ -574,6 +574,7 @@ pub fn on_event(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Generates:
 /// - `event_types() -> Vec<EventType>` — all event types from #[on_event] handlers (for subscribe_events)
 /// - `dispatch_event(&self, event: EventMessage) -> impl Future` — dispatches to the right handler
+/// - `dispatch_event_with_context(&self, event: EventMessage, ctx: &InvocationContext)` when a handler takes `ctx`
 ///
 /// Auto-subscribe: call `integration.subscribe_events(MyModule::event_types()).await?` after connect.
 /// Auto-unsubscribe: happens when module unloads (IPC connection closes).
@@ -631,9 +632,17 @@ pub fn event_handlers(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Generate dispatch_event - match on event_type and call handler(s) with DI
     let mut match_arms = Vec::new();
+    let mut match_arms_with_ctx = Vec::new();
+    let mut needs_context = false;
     for (ev_key, method_infos) in &event_to_methods {
         let ev_ident: syn::Ident = syn::parse_str(ev_key).unwrap();
         let payload_fields = event_payload_map::payload_fields_for_event(ev_key);
+        let event_needs_ctx = method_infos
+            .iter()
+            .any(|(_, params, _)| params.iter().any(|(name, _)| is_ctx_param(name)));
+        if event_needs_ctx {
+            needs_context = true;
+        }
 
         let method_calls: Vec<proc_macro2::TokenStream> = method_infos
             .iter()
@@ -648,13 +657,29 @@ pub fn event_handlers(_attr: TokenStream, item: TokenStream) -> TokenStream {
             })
             .collect();
 
-        match_arms.push(quote! {
+        if event_needs_ctx {
+            match_arms.push(quote! {
+                blvm_node::module::traits::EventType::#ev_ident => {
+                    return Err(blvm_node::module::traits::ModuleError::OperationError(
+                        "handler requires dispatch_event_with_context".to_string(),
+                    ));
+                }
+            });
+        } else {
+            match_arms.push(quote! {
+                blvm_node::module::traits::EventType::#ev_ident => {
+                    #(#method_calls)*
+                }
+            });
+        }
+        match_arms_with_ctx.push(quote! {
             blvm_node::module::traits::EventType::#ev_ident => {
                 #(#method_calls)*
             }
         });
     }
     match_arms.push(quote! { _ => {} });
+    match_arms_with_ctx.push(quote! { _ => {} });
 
     let dispatch_fn: ImplItem = syn::parse2(quote! {
         /// Dispatch event to #[on_event] handlers.
@@ -673,6 +698,25 @@ pub fn event_handlers(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     impl_block.items.push(event_types_fn);
     impl_block.items.push(dispatch_fn);
+
+    if needs_context {
+        let dispatch_with_ctx: ImplItem = syn::parse2(quote! {
+            /// Dispatch event to #[on_event] handlers that need `InvocationContext`.
+            pub async fn dispatch_event_with_context(
+                &self,
+                event: blvm_node::module::ipc::protocol::EventMessage,
+                ctx: &blvm_sdk::module::runner::InvocationContext,
+            ) -> Result<(), blvm_node::module::traits::ModuleError> {
+                use blvm_node::module::traits::EventType;
+                match event.event_type {
+                    #(#match_arms_with_ctx),*
+                }
+                Ok(())
+            }
+        })
+        .expect("dispatch_event_with_context fn should parse");
+        impl_block.items.push(dispatch_with_ctx);
+    }
 
     TokenStream::from(quote! { #impl_block })
 }
@@ -705,19 +749,22 @@ fn build_handler_call(
     let use_di = event_types_for_method.len() == 1
         && payload_fields.is_some()
         && params.iter().all(|(name, is_event)| {
-            if *is_event {
-                true
-            } else {
-                payload_fields
+            *is_event
+                || is_ctx_param(name)
+                || payload_fields
                     .as_ref()
                     .unwrap()
                     .iter()
                     .any(|(f, _)| f == name)
-            }
         });
 
     if !use_di {
-        return quote! { self.#method_ident(&event).await?; };
+        let has_ctx = params.iter().any(|(name, _)| is_ctx_param(name));
+        return if has_ctx {
+            quote! { self.#method_ident(&event, ctx).await?; }
+        } else {
+            quote! { self.#method_ident(&event).await?; }
+        };
     }
 
     let fields = payload_fields.as_ref().unwrap();
@@ -732,6 +779,8 @@ fn build_handler_call(
         .map(|(name, is_event)| {
             if *is_event {
                 quote! { &event }
+            } else if is_ctx_param(name) {
+                quote! { ctx }
             } else {
                 let ident = syn::Ident::new(name, proc_macro2::Span::call_site());
                 let (_, is_copy) = fields.iter().find(|(f, _)| *f == name).unwrap();
@@ -745,10 +794,14 @@ fn build_handler_call(
         .collect();
 
     quote! {
-        if let blvm_node::module::ipc::protocol::EventPayload::#ev_ident { #(#field_idents),* } = &event.payload {
+        if let blvm_node::module::ipc::protocol::EventPayload::#ev_ident { #(#field_idents),*, .. } = &event.payload {
             self.#method_ident(#(#call_args),*).await?;
         }
     }
+}
+
+fn is_ctx_param(name: &str) -> bool {
+    matches!(name, "ctx" | "context" | "_ctx" | "_context")
 }
 
 fn parse_on_event_args(attr: &syn::Attribute) -> Vec<syn::Ident> {
