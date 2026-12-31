@@ -16,6 +16,10 @@ struct Cli {
     /// Modules directory path
     #[arg(long, default_value = "./modules")]
     modules_dir: PathBuf,
+
+    /// Allow plaintext HTTP registry and download URLs
+    #[arg(long)]
+    insecure_http: bool,
 }
 
 #[derive(Subcommand)]
@@ -82,6 +86,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     let mut composer = NodeComposer::new(&cli.modules_dir);
+    composer
+        .registry_mut()
+        .set_allow_insecure_http(cli.insecure_http);
 
     match cli.command {
         Some(Commands::Compose { config }) => {
@@ -151,25 +158,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
-        Some(Commands::Modules(ModuleCommands::Install { source, version: _ })) => {
-            let module_source = if source.starts_with("http://") || source.starts_with("https://") {
-                let (url, name) = if let Some(pos) = source.find("#") {
-                    (
-                        source[..pos].to_string(),
-                        Some(source[pos + 1..].to_string()),
-                    )
-                } else {
-                    (source.clone(), None)
-                };
-                ModuleSource::Registry { url, name }
-            } else if source.starts_with("git+") || source.contains("github.com") {
-                ModuleSource::Git {
-                    url: source,
-                    tag: None,
-                }
-            } else {
-                ModuleSource::Path(PathBuf::from(source))
-            };
+        Some(Commands::Modules(ModuleCommands::Install { source, version })) => {
+            let module_source = classify_install_source(&source, version);
 
             println!("Installing module from: {module_source:?}");
             let module = composer.registry_mut().install_module(module_source)?;
@@ -201,4 +191,44 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
     }
+}
+
+fn classify_install_source(source: &str, version: Option<String>) -> ModuleSource {
+    if let Some(url) = source.strip_prefix("git+") {
+        return ModuleSource::Git {
+            url: url.to_string(),
+            tag: version,
+        };
+    }
+    if is_github_host(source) || source.starts_with("git@") {
+        return ModuleSource::Git {
+            url: source.to_string(),
+            tag: version,
+        };
+    }
+    if source.starts_with("http://") || source.starts_with("https://") {
+        let (url, name) = if let Some(pos) = source.find('#') {
+            (
+                source[..pos].to_string(),
+                Some(source[pos + 1..].to_string()),
+            )
+        } else {
+            (source.to_string(), None)
+        };
+        return ModuleSource::Registry { url, name };
+    }
+    ModuleSource::Path(PathBuf::from(source))
+}
+
+fn is_github_host(source: &str) -> bool {
+    let rest = source
+        .strip_prefix("https://")
+        .or_else(|| source.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let hostport = rest.split('/').next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    let host = hostport.split(':').next().unwrap_or(hostport);
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
 }

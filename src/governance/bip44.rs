@@ -115,6 +115,16 @@ impl Bip44Path {
         }
 
         // Parse purpose (should be 44')
+        if !parts[0].ends_with('\'') || !parts[1].ends_with('\'') || !parts[2].ends_with('\'') {
+            return Err(GovernanceError::InvalidInput(
+                "BIP44 purpose, coin type, and account must be hardened".to_string(),
+            ));
+        }
+        if parts[3].ends_with('\'') || parts[4].ends_with('\'') {
+            return Err(GovernanceError::InvalidInput(
+                "BIP44 change and address index must not be hardened".to_string(),
+            ));
+        }
         let purpose_str = parts[0].trim_end_matches('\'');
         let purpose: u32 = purpose_str
             .parse()
@@ -158,6 +168,17 @@ impl Bip44Path {
             .parse()
             .map_err(|_| GovernanceError::InvalidInput("Invalid address index".to_string()))?;
 
+        if account >= 0x80000000 {
+            return Err(GovernanceError::InvalidInput(
+                "BIP44 account must be less than 2^31".to_string(),
+            ));
+        }
+        if address_index >= 0x80000000 {
+            return Err(GovernanceError::InvalidInput(
+                "BIP44 address index must be less than 2^31".to_string(),
+            ));
+        }
+
         Ok(Bip44Path {
             purpose,
             coin_type,
@@ -172,6 +193,11 @@ impl Bip44Path {
         &self,
         master_private: &ExtendedPrivateKey,
     ) -> GovernanceResult<(ExtendedPrivateKey, ExtendedPublicKey)> {
+        if self.account >= 0x80000000 || self.address_index >= 0x80000000 {
+            return Err(GovernanceError::InvalidInput(
+                "BIP44 account and address index must be less than 2^31".to_string(),
+            ));
+        }
         // Build derivation path indices (all hardened for purpose, coin_type, account)
         let indices = vec![
             0x80000000 | self.purpose,           // purpose' (hardened)
@@ -210,7 +236,7 @@ impl fmt::Display for Bip44Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "m/{}/{}'/{}'/{}/{}",
+            "m/{}'/{}'/{}'/{}/{}",
             self.purpose,
             self.coin_type.value(),
             self.account,
@@ -301,7 +327,9 @@ mod tests {
     #[test]
     fn test_bip44_path_string() {
         let path = Bip44Path::bitcoin_mainnet(0, ChangeChain::External, 0);
-        assert_eq!(path.to_string(), "m/44/0'/0'/0/0");
+        assert_eq!(path.to_string(), "m/44'/0'/0'/0/0");
+        assert!(Bip44Path::from_string("m/44/0/0/0/0").is_err());
+        assert!(Bip44Path::from_string("m/44'/0'/0'/0/2147483648").is_err());
 
         let parsed = Bip44Path::from_string("m/44'/0'/0'/0/0").unwrap();
         assert_eq!(parsed.purpose, 44);

@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::time::{Duration, sleep};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::module::timers::{Exec, TimerRegistry, sdk_tick_spec};
 
@@ -484,34 +484,38 @@ async fn register_sdk_tick<FTick, FutTick>(
 {
     use blvm_node::module::timers::types::{AckMode, CreateMode, TimerAck};
 
+    let api = Arc::clone(node_api);
+    let db = Arc::clone(db);
+    let tick = Arc::new(on_tick);
+    let handler: crate::module::timers::FireFn = Arc::new(move |_fire| {
+        let api = Arc::clone(&api);
+        let db = Arc::clone(&db);
+        let tick = Arc::clone(&tick);
+        Box::pin(async move {
+            tick(api, db).await;
+            info!("Module running");
+            Ok(TimerAck::Continue)
+        })
+    });
+    timers.register_pending_key(
+        "sdk.tick".into(),
+        Exec::Serial,
+        AckMode::Completion,
+        Arc::clone(&handler),
+    );
     let info = match node_api
         .timer_create(sdk_tick_spec(), CreateMode::Ensure)
         .await
     {
         Ok(info) => info,
         Err(err) => {
+            timers.clear_pending_key("sdk.tick");
             info!("sdk tick was not registered: {err}");
             return;
         }
     };
-    let api = Arc::clone(node_api);
-    let db = Arc::clone(db);
-    let tick = Arc::new(on_tick);
-    timers.register(
-        info.timer_id,
-        Exec::Serial,
-        AckMode::Completion,
-        Arc::new(move |_fire| {
-            let api = Arc::clone(&api);
-            let db = Arc::clone(&db);
-            let tick = Arc::clone(&tick);
-            Box::pin(async move {
-                tick(api, db).await;
-                info!("Module running");
-                Ok(TimerAck::Continue)
-            })
-        }),
-    );
+    timers.register(info.timer_id, Exec::Serial, AckMode::Completion, handler);
+    timers.clear_pending_key("sdk.tick");
 }
 
 enum LoopWake {
@@ -546,6 +550,7 @@ pub(crate) async fn module_loop<M, C, F, FE, Fut>(
     let mut queued_invocations = VecDeque::new();
     let mut serial: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = None;
     let mut closing = false;
+    let mut events_closed = false;
 
     loop {
         if serial.is_none() {
@@ -577,21 +582,33 @@ pub(crate) async fn module_loop<M, C, F, FE, Fut>(
         }
 
         if let Some(mut job) = serial.take() {
-            let wake = tokio::select! {
-                _ = &mut job => LoopWake::SerialDone,
-                msg = event_rx.recv() => LoopWake::Event(Box::new(msg)),
-                inv = invocation_rx.recv() => LoopWake::Invocation(inv),
+            let wake = if events_closed {
+                tokio::select! {
+                    _ = &mut job => LoopWake::SerialDone,
+                    inv = invocation_rx.recv() => LoopWake::Invocation(inv),
+                }
+            } else {
+                tokio::select! {
+                    _ = &mut job => LoopWake::SerialDone,
+                    msg = event_rx.recv() => LoopWake::Event(Box::new(msg)),
+                    inv = invocation_rx.recv() => LoopWake::Invocation(inv),
+                }
             };
             if !matches!(wake, LoopWake::SerialDone) {
                 serial = Some(job);
             }
             match wake {
                 LoopWake::SerialDone => {}
-                LoopWake::Event(msg) => {
-                    if let Ok(ModuleMessage::Event(event)) = *msg {
-                        queued_events.push_back(event);
+                LoopWake::Event(msg) => match *msg {
+                    Ok(ModuleMessage::Event(event)) => queued_events.push_back(event),
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!("Module event channel lagged, skipped {skipped} events");
                     }
-                }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        events_closed = true;
+                    }
+                },
                 LoopWake::Invocation(Some((invocation, result_tx))) => {
                     if detached_timer(&timers, &invocation) {
                         if let InvocationType::Timer(fire) = invocation.invocation_type {
@@ -606,10 +623,45 @@ pub(crate) async fn module_loop<M, C, F, FE, Fut>(
             continue;
         }
 
+        if events_closed {
+            match invocation_rx.recv().await {
+                Some((invocation, result_tx)) => {
+                    if let Some(job) = dispatch_invocation(
+                        invocation,
+                        result_tx,
+                        module,
+                        cli,
+                        &ctx,
+                        &dispatch,
+                        module_api.as_ref(),
+                        &timers,
+                    )
+                    .await
+                    {
+                        serial = Some(job);
+                    }
+                }
+                None => {
+                    info!("Invocation channel closed, module unloading");
+                    break;
+                }
+            }
+            continue;
+        }
+
         tokio::select! {
             msg = event_rx.recv() => {
-                if let Ok(ModuleMessage::Event(event)) = msg {
-                    let _ = on_event(event, module, &ctx).await;
+                match msg {
+                    Ok(ModuleMessage::Event(event)) => {
+                        let _ = on_event(event, module, &ctx).await;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!("Module event channel lagged, skipped {skipped} events");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        events_closed = true;
+                    }
                 }
             }
             inv = invocation_rx.recv() => {
@@ -642,7 +694,7 @@ pub(crate) async fn module_loop<M, C, F, FE, Fut>(
 
 fn detached_timer(timers: &TimerRegistry, invocation: &InvocationMessage) -> bool {
     match &invocation.invocation_type {
-        InvocationType::Timer(fire) => timers.is_detached(&fire.timer_id),
+        InvocationType::Timer(fire) => timers.is_detached_fire(fire),
         _ => false,
     }
 }
@@ -662,7 +714,7 @@ where
     F: Fn(InvocationMessage, InvocationContext, &M, &C) -> InvocationResultMessage,
 {
     if let InvocationType::Timer(fire) = invocation.invocation_type.clone() {
-        if timers.is_detached(&fire.timer_id) {
+        if timers.is_detached_fire(&fire) {
             timers.start_detached(fire, invocation.correlation_id, result_tx);
             return None;
         }
@@ -1080,5 +1132,35 @@ mod tests {
         assert_eq!(events.load(Ordering::SeqCst), 40);
         drop(inv_tx);
         running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_event_channel_does_not_spin_and_unloads_after_invocations() {
+        let timers = TimerRegistry::new();
+        let (event_tx, event_rx) = broadcast::channel(8);
+        let (inv_tx, mut inv_rx) = mpsc::channel(8);
+        let ctx = context(Arc::clone(&timers));
+        let running = tokio::spawn(async move {
+            module_loop(
+                event_rx,
+                &mut inv_rx,
+                &(),
+                &(),
+                ctx,
+                |invocation, _, _, _| dummy_result(invocation),
+                |_event, _, _| async { Ok(()) },
+                None,
+                timers,
+            )
+            .await;
+        });
+        drop(event_tx);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!running.is_finished());
+        drop(inv_tx);
+        tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .expect("module loop spun after event channel closed")
+            .unwrap();
     }
 }

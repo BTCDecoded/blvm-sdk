@@ -5,6 +5,7 @@
 use blvm_sdk::cli::output::{OutputFormat, OutputFormatter};
 use blvm_sdk::governance::GovernanceKeypair;
 use clap::Parser;
+#[cfg(not(unix))]
 use std::fs;
 // No need for Path import
 
@@ -79,9 +80,33 @@ fn save_keypair(
     });
 
     let json_str = serde_json::to_string_pretty(&keypair_data)?;
-    fs::write(output_path, json_str)?;
+    write_secret_file(output_path, json_str.as_bytes())?;
 
     Ok(())
+}
+
+fn write_secret_file(path: &str, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, bytes)?;
+        Ok(())
+    }
 }
 
 fn format_keypair_output(

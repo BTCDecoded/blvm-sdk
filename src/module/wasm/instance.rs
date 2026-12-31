@@ -97,13 +97,17 @@ impl WasmModuleInstance {
             .ok_or_else(|| wasmtime::Error::msg("Module has no 'memory' export"))?;
 
         let data = memory.data(&mut *store);
-        let end = (ptr + len) as usize;
-        if end > data.len() {
+        let Some(end) = ptr.checked_add(len) else {
+            return Err(wasmtime::Error::msg(format!(
+                "Export '{name}' returned invalid ptr/len"
+            )));
+        };
+        if end as usize > data.len() {
             return Err(wasmtime::Error::msg(format!(
                 "Export '{name}' returned invalid ptr/len"
             )));
         }
-        let bytes = &data[ptr as usize..end];
+        let bytes = &data[ptr as usize..end as usize];
         String::from_utf8(bytes.to_vec()).map_err(|e| wasmtime::Error::msg(e.to_string()))
     }
 
@@ -141,8 +145,13 @@ impl WasmModuleInstance {
             .ok_or_else(|| wasmtime::Error::msg("Module has no 'memory' export"))?;
 
         let arg1_bytes = arg1.as_bytes();
-        let arg1_len = arg1_bytes.len().min(BUF_SIZE);
-        let arg2_len = arg2.len().min(BUF_SIZE);
+        if arg1_bytes.len() > BUF_SIZE || arg2.len() > BUF_SIZE {
+            return Err(wasmtime::Error::msg(format!(
+                "Export '{export_name}' argument exceeds {BUF_SIZE} byte buffer"
+            )));
+        }
+        let arg1_len = arg1_bytes.len();
+        let arg2_len = arg2.len();
 
         memory.write(&mut *store, BUF_A_OFFSET, &arg1_bytes[..arg1_len])?;
         memory.write(&mut *store, BUF_B_OFFSET, &arg2[..arg2_len])?;
@@ -177,13 +186,17 @@ impl WasmModuleInstance {
         }
 
         let data = memory.data(&mut *store);
-        let end = (ptr + len) as usize;
-        if end > data.len() {
+        let Some(end) = ptr.checked_add(len) else {
+            return Err(wasmtime::Error::msg(format!(
+                "Export '{export_name}' returned invalid ptr/len"
+            )));
+        };
+        if end as usize > data.len() {
             return Err(wasmtime::Error::msg(format!(
                 "Export '{export_name}' returned invalid ptr/len"
             )));
         }
-        let bytes = &data[ptr as usize..end];
+        let bytes = &data[ptr as usize..end as usize];
         String::from_utf8(bytes.to_vec()).map_err(|e| wasmtime::Error::msg(e.to_string()))
     }
 
@@ -202,8 +215,13 @@ impl WasmModuleInstance {
             .get_memory(&mut *store, "memory")
             .ok_or_else(|| wasmtime::Error::msg("Module has no 'memory' export"))?;
         let bytes = event_json.as_bytes();
-        let len = bytes.len().min(BUF_SIZE);
-        memory.write(&mut *store, BUF_A_OFFSET, &bytes[..len])?;
+        if bytes.len() > BUF_SIZE {
+            return Err(wasmtime::Error::msg(format!(
+                "on_event payload exceeds {BUF_SIZE} byte buffer"
+            )));
+        }
+        let len = bytes.len();
+        memory.write(&mut *store, BUF_A_OFFSET, bytes)?;
         reset_guest_fuel(&mut store)?;
         let mut results = [wasmtime::Val::I32(0), wasmtime::Val::I32(0)];
         func.call(
@@ -224,13 +242,17 @@ impl WasmModuleInstance {
             return Ok(String::new());
         }
         let data = memory.data(&mut *store);
-        let end = (ptr + out_len) as usize;
-        if end > data.len() {
+        let Some(end) = ptr.checked_add(out_len) else {
+            return Err(wasmtime::Error::msg(
+                "Export 'on_event' returned invalid ptr/len",
+            ));
+        };
+        if end as usize > data.len() {
             return Err(wasmtime::Error::msg(
                 "Export 'on_event' returned invalid ptr/len",
             ));
         }
-        String::from_utf8(data[ptr as usize..end].to_vec())
+        String::from_utf8(data[ptr as usize..end as usize].to_vec())
             .map_err(|e| wasmtime::Error::msg(e.to_string()))
     }
 }

@@ -62,26 +62,8 @@ pub fn validate_composition(
         }
     }
 
-    // Check for capability conflicts: two modules providing same capability
-    let mut capability_providers: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    for dep in &dependencies {
-        for cap in &dep.capabilities {
-            capability_providers
-                .entry(cap.clone())
-                .or_default()
-                .push(dep.name.clone());
-        }
-    }
-    for (cap, providers) in &capability_providers {
-        if providers.len() > 1 {
-            errors.push(format!(
-                "Capability '{}' provided by multiple modules: {}",
-                cap,
-                providers.join(", ")
-            ));
-        }
-    }
+    // Capabilities are module permissions, not exclusive providers. Two modules may
+    // both declare `read_blockchain`.
 
     // Check for circular dependencies
     // (Already handled by dependency resolution, but double-check here)

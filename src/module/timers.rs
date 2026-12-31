@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 pub use blvm_node::module::timers::types::TimerInfo;
 
 type FireFut = Pin<Box<dyn Future<Output = Result<TimerAck, String>> + Send>>;
-type FireFn = Arc<dyn Fn(TimerFire) -> FireFut + Send + Sync>;
+pub(crate) type FireFn = Arc<dyn Fn(TimerFire) -> FireFut + Send + Sync>;
 
 /// Where a timer handler runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +36,7 @@ pub enum Exec {
     Dedicated(String),
 }
 
+#[derive(Clone)]
 struct Slot {
     exec: Exec,
     ack: AckMode,
@@ -45,6 +46,7 @@ struct Slot {
 /// Handlers keyed by the id the node returned from `timer_create`.
 pub struct TimerRegistry {
     slots: Mutex<HashMap<TimerId, Slot>>,
+    pending_keys: Mutex<HashMap<String, Slot>>,
     blocking: Arc<Semaphore>,
     dedicated: Mutex<HashMap<String, mpsc::UnboundedSender<DedicatedJob>>>,
 }
@@ -59,6 +61,7 @@ impl TimerRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             slots: Mutex::new(HashMap::new()),
+            pending_keys: Mutex::new(HashMap::new()),
             blocking: Arc::new(Semaphore::new(4)),
             dedicated: Mutex::new(HashMap::new()),
         })
@@ -71,12 +74,46 @@ impl TimerRegistry {
             .insert(id, Slot { exec, ack, run });
     }
 
+    pub fn register_pending_key(&self, key: String, exec: Exec, ack: AckMode, run: FireFn) {
+        self.pending_keys
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(key, Slot { exec, ack, run });
+    }
+
+    pub fn clear_pending_key(&self, key: &str) {
+        self.pending_keys
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(key);
+    }
+
+    pub fn unregister(&self, id: TimerId) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id);
+    }
+
     pub fn is_detached(&self, id: &TimerId) -> bool {
         self.slots
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .get(id)
             .is_some_and(|slot| !matches!(slot.exec, Exec::Serial))
+    }
+
+    pub fn is_detached_fire(&self, fire: &TimerFire) -> bool {
+        if self.is_detached(&fire.timer_id) {
+            return true;
+        }
+        fire.key.as_ref().is_some_and(|key| {
+            self.pending_keys
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(key)
+                .is_some_and(|slot| !matches!(slot.exec, Exec::Serial))
+        })
     }
 
     /// Start a Task, Blocking, or Dedicated handler. The result is sent later.
@@ -86,10 +123,28 @@ impl TimerRegistry {
         correlation_id: u64,
         result_tx: oneshot::Sender<InvocationResultMessage>,
     ) {
-        let Some(slot) = self.slot(&fire.timer_id) else {
-            let _ = result_tx.send(timer_failure(correlation_id, "unknown timer"));
+        if let Some(slot) = self.slot_for_fire(&fire) {
+            self.launch_detached(slot, fire, correlation_id, result_tx);
             return;
-        };
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            match this.wait_for_slot(&fire).await {
+                Some(slot) => this.launch_detached(slot, fire, correlation_id, result_tx),
+                None => {
+                    let _ = result_tx.send(timer_failure(correlation_id, "unknown timer"));
+                }
+            }
+        });
+    }
+
+    fn launch_detached(
+        self: &Arc<Self>,
+        slot: Slot,
+        fire: TimerFire,
+        correlation_id: u64,
+        result_tx: oneshot::Sender<InvocationResultMessage>,
+    ) {
         if slot.ack == AckMode::Receipt {
             let _ = result_tx.send(timer_ok(correlation_id, TimerAck::Continue));
             self.launch(slot, fire, None);
@@ -106,10 +161,26 @@ impl TimerRegistry {
         fire: &TimerFire,
         result_tx: oneshot::Sender<InvocationResultMessage>,
     ) {
-        let Some(slot) = self.slot(&fire.timer_id) else {
+        let Some(slot) = self.wait_for_slot(fire).await else {
             let _ = result_tx.send(timer_failure(correlation_id, "unknown timer"));
             return;
         };
+        if !matches!(slot.exec, Exec::Serial) {
+            let this_fire = fire.clone();
+            // The fire arrived before spawn registered the id. Run it detached now.
+            if slot.ack == AckMode::Receipt {
+                let _ = result_tx.send(timer_ok(correlation_id, TimerAck::Continue));
+                // `run_serial` is only used from the module loop; launch needs Arc.
+                let _ = (slot.run)(this_fire).await;
+                return;
+            }
+            let message = match (slot.run)(this_fire).await {
+                Ok(ack) => timer_ok(correlation_id, ack),
+                Err(err) => timer_failure(correlation_id, &err),
+            };
+            let _ = result_tx.send(message);
+            return;
+        }
         if slot.ack == AckMode::Receipt {
             let _ = result_tx.send(timer_ok(correlation_id, TimerAck::Continue));
             let _ = (slot.run)(fire.clone()).await;
@@ -122,14 +193,40 @@ impl TimerRegistry {
         let _ = result_tx.send(message);
     }
 
+    fn slot_for_fire(&self, fire: &TimerFire) -> Option<Slot> {
+        if let Some(slot) = self.slot(&fire.timer_id) {
+            return Some(slot);
+        }
+        let key = fire.key.as_ref()?;
+        let pending = self
+            .pending_keys
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .cloned()?;
+        self.slots
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(fire.timer_id, pending.clone());
+        Some(pending)
+    }
+
+    async fn wait_for_slot(&self, fire: &TimerFire) -> Option<Slot> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(slot) = self.slot_for_fire(fire) {
+                return Some(slot);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     fn slot(&self, id: &TimerId) -> Option<Slot> {
         let slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
-        let slot = slots.get(id)?;
-        Some(Slot {
-            exec: slot.exec.clone(),
-            ack: slot.ack,
-            run: Arc::clone(&slot.run),
-        })
+        slots.get(id).cloned()
     }
 
     fn launch(
@@ -219,7 +316,7 @@ impl TimerRegistry {
         let (tx, mut rx) = mpsc::unbounded_channel();
         tx.send(DedicatedJob { fire, run, done })
             .map_err(|_| "dedicated thread stopped".to_string())?;
-        threads.insert(name.clone(), tx);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name(format!("blvm-timer-{name}"))
             .spawn(move || {
@@ -227,8 +324,14 @@ impl TimerRegistry {
                     .enable_all()
                     .build()
                 {
-                    Ok(runtime) => runtime,
-                    Err(_) => return,
+                    Ok(runtime) => {
+                        let _ = ready_tx.send(Ok(()));
+                        runtime
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.to_string()));
+                        return;
+                    }
                 };
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&runtime, async move {
@@ -243,7 +346,14 @@ impl TimerRegistry {
                 });
             })
             .map_err(|err| err.to_string())?;
-        Ok(())
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                threads.insert(name, tx);
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("dedicated thread failed to start".to_string()),
+        }
     }
 }
 
@@ -529,12 +639,32 @@ impl TimerBuilder {
         } else {
             CreateMode::CreateOnly
         };
-        let info = api.timer_create(self.spec.clone(), mode).await?;
         let run: FireFn = Arc::new(move |fire| Box::pin(handler(fire)));
+        if let Some(key) = self.spec.key.clone() {
+            registry.register_pending_key(
+                key,
+                self.exec.clone(),
+                self.spec.delivery.ack,
+                Arc::clone(&run),
+            );
+        }
+        let info = match api.timer_create(self.spec.clone(), mode).await {
+            Ok(info) => info,
+            Err(err) => {
+                if let Some(key) = &self.spec.key {
+                    registry.clear_pending_key(key);
+                }
+                return Err(err);
+            }
+        };
         registry.register(info.timer_id, self.exec, self.spec.delivery.ack, run);
+        if let Some(key) = &self.spec.key {
+            registry.clear_pending_key(key);
+        }
         Ok(TimerHandle {
             id: info.timer_id,
             api,
+            registry,
         })
     }
 }
@@ -549,11 +679,14 @@ impl Default for TimerBuilder {
 pub struct TimerHandle {
     id: TimerId,
     api: Arc<dyn NodeAPI>,
+    registry: Arc<TimerRegistry>,
 }
 
 impl TimerHandle {
     pub async fn cancel(&self) -> Result<(), ModuleError> {
-        self.api.timer_cancel(TimerTarget::Id(self.id)).await
+        self.api.timer_cancel(TimerTarget::Id(self.id)).await?;
+        self.registry.unregister(self.id);
+        Ok(())
     }
 
     pub async fn pause(&self) -> Result<(), ModuleError> {
@@ -748,5 +881,37 @@ mod tests {
         serial.await.unwrap();
         let message = rx.await.unwrap();
         assert!(message.success);
+    }
+
+    #[tokio::test]
+    async fn pending_key_fire_runs_before_id_register() {
+        let registry = TimerRegistry::new();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_h = Arc::clone(&ran);
+        registry.register_pending_key(
+            "boot".into(),
+            Exec::Task,
+            AckMode::Completion,
+            Arc::new(move |_fire| {
+                let ran_h = Arc::clone(&ran_h);
+                Box::pin(async move {
+                    ran_h.fetch_add(1, Ordering::SeqCst);
+                    Ok(TimerAck::Continue)
+                })
+            }),
+        );
+        let id = TimerId([9; 16]);
+        let mut fire = fire(id);
+        fire.key = Some("boot".into());
+        let (tx, rx) = oneshot::channel();
+        registry.start_detached(fire, 4, tx);
+        let message = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("pending-key fire waited for id register")
+            .unwrap();
+        assert!(message.success);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        registry.unregister(id);
+        assert!(registry.slot(&id).is_none());
     }
 }

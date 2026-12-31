@@ -35,6 +35,10 @@ pub fn parse_args(
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
+            if arg == "--" {
+                i += 1;
+                continue;
+            }
             if arg.starts_with("--") {
                 let key = arg.trim_start_matches('-');
                 if key.is_empty() {
@@ -43,7 +47,7 @@ pub fn parse_args(
                 }
                 let param_name = find_param_by_long(arg_specs, key);
                 i += 1;
-                if i < args.len() && !args[i].starts_with('-') {
+                if takes_value(arg_specs, param_name) && next_is_option_value(args, i) {
                     let value = args[i].clone();
                     i += 1;
                     map.insert(param_name.to_string(), value);
@@ -55,7 +59,7 @@ pub fn parse_args(
                 let short = &arg[1..];
                 let param_name = find_param_by_short(arg_specs, short);
                 i += 1;
-                if i < args.len() && !args[i].starts_with('-') {
+                if takes_value(arg_specs, param_name) && next_is_option_value(args, i) {
                     let value = args[i].clone();
                     i += 1;
                     map.insert(param_name.to_string(), value);
@@ -76,6 +80,18 @@ pub fn parse_args(
     }
 
     Ok(map)
+}
+
+fn takes_value(specs: &[CliArgSpec], param_name: &str) -> bool {
+    specs
+        .iter()
+        .find(|spec| spec.name == param_name)
+        .and_then(|spec| spec.takes_value)
+        .unwrap_or(true)
+}
+
+fn next_is_option_value(args: &[String], i: usize) -> bool {
+    args.get(i).is_some_and(|next| next != "--")
 }
 
 fn find_param_by_long<'a>(specs: &'a [CliArgSpec], long: &'a str) -> &'a str {
@@ -115,5 +131,29 @@ pub fn coerce_bool(s: &str) -> Result<bool, ModuleError> {
         Ok(false)
     } else {
         Err(ModuleError::Other(format!("invalid bool: {s}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, takes_value: bool) -> CliArgSpec {
+        CliArgSpec {
+            name: name.to_string(),
+            long_name: Some(name.to_string()),
+            short_name: None,
+            required: Some(false),
+            takes_value: Some(takes_value),
+            default: None,
+        }
+    }
+
+    #[test]
+    fn negative_number_is_a_value() {
+        let specs = [spec("offset", true)];
+        let args = vec!["--offset".to_string(), "-5".to_string()];
+        let map = parse_args(&args, &specs).unwrap();
+        assert_eq!(map.get("offset").map(String::as_str), Some("-5"));
     }
 }

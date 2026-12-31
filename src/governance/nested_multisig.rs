@@ -49,8 +49,18 @@ impl NestedMultisig {
             });
         }
 
-        // Validate each team has enough maintainers
+        let mut team_ids = std::collections::HashSet::new();
+        let mut githubs = std::collections::HashSet::new();
+        let mut public_keys = std::collections::HashSet::new();
+
+        // Validate each team has enough maintainers and unique identities
         for team in &teams {
+            if !team_ids.insert(team.id.clone()) {
+                return Err(GovernanceError::InvalidMultisig(format!(
+                    "Duplicate team id {}",
+                    team.id
+                )));
+            }
             if team.maintainers.len() < maintainers_per_team_required {
                 return Err(GovernanceError::InvalidMultisig(format!(
                     "Team {} has {} maintainers, but {} required",
@@ -58,6 +68,19 @@ impl NestedMultisig {
                     team.maintainers.len(),
                     maintainers_per_team_required
                 )));
+            }
+            for maintainer in &team.maintainers {
+                if !githubs.insert(maintainer.github.clone()) {
+                    return Err(GovernanceError::InvalidMultisig(format!(
+                        "Duplicate github {}",
+                        maintainer.github
+                    )));
+                }
+                if !public_keys.insert(maintainer.public_key.clone()) {
+                    return Err(GovernanceError::InvalidMultisig(
+                        "Duplicate maintainer public key".to_string(),
+                    ));
+                }
             }
         }
 
@@ -104,6 +127,7 @@ impl NestedMultisig {
             // Decision: docs/decisions/nested-maintainer-counts-once.md
             let mut valid_sigs = 0;
             let mut seen_maintainers = std::collections::HashSet::new();
+            let mut seen_keys = std::collections::HashSet::new();
             if let Some(sigs) = team_signatures.get(&team.id) {
                 for (github, sig) in sigs {
                     // Find maintainer's public key
@@ -114,6 +138,7 @@ impl NestedMultisig {
                             &maintainer.public_key,
                         )?
                         && seen_maintainers.insert(github.clone())
+                        && seen_keys.insert(maintainer.public_key.clone())
                     {
                         valid_sigs += 1;
                     }
@@ -205,6 +230,49 @@ mod tests {
         let result = nested.verify(message, &entries).unwrap();
         assert_eq!(result.team_details[0].maintainers_signed, 1);
         assert!(!result.inter_team_approved);
+    }
+
+    #[test]
+    fn duplicate_team_id_is_rejected() {
+        let alice = GovernanceKeypair::generate().unwrap();
+        let bob = GovernanceKeypair::generate().unwrap();
+        let team = |github: &str, keypair: &GovernanceKeypair| Team {
+            id: "core".into(),
+            name: "core".into(),
+            maintainers: vec![TeamMaintainer {
+                github: github.into(),
+                public_key: keypair.public_key(),
+            }],
+        };
+        let err =
+            NestedMultisig::new(vec![team("alice", &alice), team("bob", &bob)], 2, 1).unwrap_err();
+        assert!(err.to_string().contains("Duplicate team id"));
+    }
+
+    #[test]
+    fn same_key_under_two_names_is_rejected() {
+        let alice = GovernanceKeypair::generate().unwrap();
+        let bob = GovernanceKeypair::generate().unwrap();
+        let team = Team {
+            id: "core".into(),
+            name: "core".into(),
+            maintainers: vec![
+                TeamMaintainer {
+                    github: "alice".into(),
+                    public_key: alice.public_key(),
+                },
+                TeamMaintainer {
+                    github: "alice-alias".into(),
+                    public_key: alice.public_key(),
+                },
+                TeamMaintainer {
+                    github: "bob".into(),
+                    public_key: bob.public_key(),
+                },
+            ],
+        };
+        let err = NestedMultisig::new(vec![team], 1, 2).unwrap_err();
+        assert!(err.to_string().contains("Duplicate maintainer public key"));
     }
 }
 

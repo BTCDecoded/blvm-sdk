@@ -78,7 +78,7 @@ fn main() {
         Ok(result) => {
             let output = format_verification_output(&result, &args, &formatter);
             println!("{output}");
-            if !result.threshold_met {
+            if !result.threshold_met || result.invalid_signatures > 0 {
                 std::process::exit(1);
             }
         }
@@ -113,7 +113,7 @@ fn verify_message(args: &Args) -> Result<VerificationResult, Box<dyn std::error:
     // Load public keys if provided
     let public_keys = if let Some(pubkey_files) = &args.pubkeys {
         let pubkey_files = parse_comma_separated(pubkey_files);
-        load_public_keys(&pubkey_files)?
+        dedupe_public_keys(load_public_keys(&pubkey_files)?)?
     } else {
         Vec::new()
     };
@@ -126,9 +126,9 @@ fn verify_message(args: &Args) -> Result<VerificationResult, Box<dyn std::error:
 
     for signature in &signatures {
         let mut matched = false;
-        for (index, public_key) in public_keys.iter().enumerate() {
+        for public_key in &public_keys {
             if blvm_sdk::governance::verify_signature(signature, &message_bytes, public_key)? {
-                if seen_keys.insert(index) {
+                if seen_keys.insert(public_key.to_bytes()) {
                     valid_signatures += 1;
                 }
                 matched = true;
@@ -219,6 +219,20 @@ fn load_public_keys(pubkey_files: &[String]) -> Result<Vec<PublicKey>, Box<dyn s
     Ok(public_keys)
 }
 
+fn dedupe_public_keys(
+    public_keys: Vec<PublicKey>,
+) -> Result<Vec<PublicKey>, Box<dyn std::error::Error>> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for key in public_keys {
+        if !seen.insert(key.to_bytes()) {
+            return Err("Duplicate public keys not allowed".into());
+        }
+        unique.push(key);
+    }
+    Ok(unique)
+}
+
 fn format_verification_output(
     result: &VerificationResult,
     args: &Args,
@@ -226,7 +240,7 @@ fn format_verification_output(
 ) -> String {
     if args.format == OutputFormat::Json {
         let output_data = serde_json::json!({
-            "success": result.threshold_met,
+            "success": result.threshold_met && result.invalid_signatures == 0,
             "message": result.message.description(),
             "valid_signatures": result.valid_signatures,
             "invalid_signatures": result.invalid_signatures,

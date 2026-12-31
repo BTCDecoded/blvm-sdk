@@ -10,10 +10,19 @@ use rand::rngs::OsRng;
 use std::fmt;
 
 /// A governance keypair for signing governance messages.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GovernanceKeypair {
     pub secret_key: [u8; 32],
     pub public_key: [u8; 33],
+}
+
+impl fmt::Debug for GovernanceKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GovernanceKeypair")
+            .field("secret_key", &"[redacted]")
+            .field("public_key", &hex::encode(self.public_key))
+            .finish()
+    }
 }
 
 /// A public key for governance operations.

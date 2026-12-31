@@ -55,7 +55,7 @@ toml = "=0.8.2"
 # `sled` and `redb` stay optional.
 # Caret 0.4 matches published blvm-node 0.4.1. The release job replaces this with the exact crates.io version.
 blvm-node = { version = "0.4", optional = true, default-features = false }
-tokio = { version = "=1.54.1", features = ["rt", "macros", "sync", "fs"] }
+tokio = { version = "=1.54.1", features = ["rt", "macros", "sync", "fs", "time"] }
 tracing = "0.1"
 reqwest = { version = "0.12", features = ["json", "blocking"], optional = true }
 flate2 = { version = "1.0", optional = true, default-features = false, features = ["rust_backend"] }
