@@ -8,6 +8,15 @@ use wasmtime::{Engine, Extern, Linker, StoreLimits};
 /// Key-value pair for WASM host storage iteration.
 type WasmKvPair = (Vec<u8>, Vec<u8>);
 
+/// Guest-to-host reads are capped at 1 MiB. Host-to-guest ABI buffers stay 4 KiB.
+const MAX_HOST_READ_BYTES: usize = 1024 * 1024;
+/// Log messages are capped separately so a guest cannot flood the host logger.
+const MAX_HOST_LOG_BYTES: usize = 16 * 1024;
+const MAX_OPEN_TREES: usize = 64;
+const MAX_OPEN_ITERS: usize = 64;
+const MAX_SCAN_PAIRS: usize = 100_000;
+const MAX_SCAN_BYTES: usize = 8 * 1024 * 1024;
+
 /// Minimal tree interface for WASM host storage. Embedder implements this.
 pub trait WasmTree: Send + Sync {
     fn insert(&self, key: &[u8], value: &[u8]) -> Result<(), String>;
@@ -60,6 +69,9 @@ impl WasmHostContext {
     }
 
     fn open_tree(&self, name: &str) -> Result<i32, String> {
+        if self.trees.borrow().len() >= MAX_OPEN_TREES {
+            return Err(format!("open tree limit is {MAX_OPEN_TREES}"));
+        }
         let tree = self.storage.open_tree(name)?;
         let id = {
             let mut next = self.next_tree_id.borrow_mut();
@@ -80,8 +92,18 @@ impl WasmHostContext {
     }
 
     fn iter_open(&self, tree_id: i32) -> Result<i32, String> {
+        if self.iters.borrow().len() >= MAX_OPEN_ITERS {
+            return Err(format!("open iterator limit is {MAX_OPEN_ITERS}"));
+        }
         let tree = self.get_tree(tree_id)?;
         let pairs = tree.scan()?;
+        if pairs.len() > MAX_SCAN_PAIRS {
+            return Err(format!("scan exceeds {MAX_SCAN_PAIRS} pairs"));
+        }
+        let total_bytes: usize = pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+        if total_bytes > MAX_SCAN_BYTES {
+            return Err(format!("scan exceeds {MAX_SCAN_BYTES} bytes"));
+        }
         let id = {
             let mut next = self.next_iter_id.borrow_mut();
             let id = *next;
@@ -92,17 +114,26 @@ impl WasmHostContext {
         Ok(id)
     }
 
-    fn iter_next(&self, iter_handle: i32) -> Result<Option<WasmKvPair>, String> {
-        let mut iters = self.iters.borrow_mut();
+    fn iter_peek(&self, iter_handle: i32) -> Result<Option<WasmKvPair>, String> {
+        let iters = self.iters.borrow();
         let (pairs, idx) = iters
-            .get_mut(&iter_handle)
+            .get(&iter_handle)
             .ok_or_else(|| format!("Unknown iter_handle {iter_handle}"))?;
         if *idx >= pairs.len() {
             return Ok(None);
         }
-        let (k, v) = pairs[*idx].clone();
-        *idx += 1;
-        Ok(Some((k, v)))
+        Ok(Some(pairs[*idx].clone()))
+    }
+
+    fn iter_advance(&self, iter_handle: i32) -> Result<(), String> {
+        let mut iters = self.iters.borrow_mut();
+        let (pairs, idx) = iters
+            .get_mut(&iter_handle)
+            .ok_or_else(|| format!("Unknown iter_handle {iter_handle}"))?;
+        if *idx < pairs.len() {
+            *idx += 1;
+        }
+        Ok(())
     }
 
     fn iter_close(&self, iter_handle: i32) {
@@ -121,20 +152,16 @@ pub fn create_host_imports(engine: &Engine) -> Result<Linker<WasmHostContext>, S
                 if len <= 0 {
                     return;
                 }
-                if let Some(mem) = caller.get_export("memory").and_then(Extern::into_memory) {
-                    let ptr_u = ptr as usize;
-                    let len_u = len as usize;
-                    let mut buf = vec![0u8; len_u];
-                    if mem.read(&caller, ptr_u, &mut buf).is_ok() {
-                        let msg = String::from_utf8_lossy(&buf);
-                        match level {
-                            0 => tracing::trace!("[wasm] {}", msg),
-                            1 => tracing::debug!("[wasm] {}", msg),
-                            2 => tracing::info!("[wasm] {}", msg),
-                            3 => tracing::warn!("[wasm] {}", msg),
-                            _ => tracing::error!("[wasm] {}", msg),
-                        }
-                    }
+                let Some(buf) = read_slice_capped(&mut caller, ptr, len, MAX_HOST_LOG_BYTES) else {
+                    return;
+                };
+                let msg = String::from_utf8_lossy(&buf);
+                match level {
+                    0 => tracing::trace!("[wasm] {}", msg),
+                    1 => tracing::debug!("[wasm] {}", msg),
+                    2 => tracing::info!("[wasm] {}", msg),
+                    3 => tracing::warn!("[wasm] {}", msg),
+                    _ => tracing::error!("[wasm] {}", msg),
                 }
             },
         )
@@ -167,13 +194,17 @@ pub fn create_host_imports(engine: &Engine) -> Result<Linker<WasmHostContext>, S
              v_ptr: i32,
              v_len: i32|
              -> i32 {
+                let Some(k) = read_slice(&mut caller, k_ptr, k_len) else {
+                    return -1;
+                };
+                let Some(v) = read_slice(&mut caller, v_ptr, v_len) else {
+                    return -1;
+                };
                 let ctx = caller.data();
                 let tree = match ctx.get_tree(tree_id) {
                     Ok(t) => t,
                     Err(_) => return -1,
                 };
-                let k = read_slice(&mut caller, k_ptr, k_len).unwrap_or_default();
-                let v = read_slice(&mut caller, v_ptr, v_len).unwrap_or_default();
                 tree.insert(&k, &v).map(|_| 0).unwrap_or(-1)
             },
         )
@@ -190,17 +221,22 @@ pub fn create_host_imports(engine: &Engine) -> Result<Linker<WasmHostContext>, S
              out_ptr: i32,
              out_len: i32|
              -> i32 {
+                if out_len < 0 {
+                    return -1;
+                }
+                let Some(k) = read_slice(&mut caller, k_ptr, k_len) else {
+                    return -1;
+                };
                 let ctx = caller.data();
                 let tree = match ctx.get_tree(tree_id) {
                     Ok(t) => t,
                     Err(_) => return -1,
                 };
-                let k = read_slice(&mut caller, k_ptr, k_len).unwrap_or_default();
                 let value = match tree.get(&k) {
                     Ok(Some(v)) => v,
                     Ok(None) | Err(_) => return -1,
                 };
-                if (out_len as usize) < value.len() {
+                if (out_len as u32 as usize) < value.len() {
                     return -1;
                 }
                 write_slice(&mut caller, out_ptr, out_len, &value)
@@ -219,12 +255,14 @@ pub fn create_host_imports(engine: &Engine) -> Result<Linker<WasmHostContext>, S
              k_ptr: i32,
              k_len: i32|
              -> i32 {
+                let Some(k) = read_slice(&mut caller, k_ptr, k_len) else {
+                    return -1;
+                };
                 let ctx = caller.data();
                 let tree = match ctx.get_tree(tree_id) {
                     Ok(t) => t,
                     Err(_) => return -1,
                 };
-                let k = read_slice(&mut caller, k_ptr, k_len).unwrap_or_default();
                 tree.remove(&k).map(|_| 0).unwrap_or(-1)
             },
         )
@@ -251,19 +289,24 @@ pub fn create_host_imports(engine: &Engine) -> Result<Linker<WasmHostContext>, S
              v_out_ptr: i32,
              v_out_len: i32|
              -> i32 {
-                let ctx = caller.data();
-                let (k, v) = match ctx.iter_next(iter_handle) {
+                if k_out_len < 0 || v_out_len < 0 {
+                    return -1;
+                }
+                let (k, v) = match caller.data().iter_peek(iter_handle) {
                     Ok(Some(pair)) => pair,
                     Ok(None) => return 0,
                     Err(_) => return -1,
                 };
-                if (k_out_len as usize) < k.len() || (v_out_len as usize) < v.len() {
+                if (k_out_len as u32 as usize) < k.len() || (v_out_len as u32 as usize) < v.len() {
                     return -1;
                 }
                 if write_slice(&mut caller, k_out_ptr, k_out_len, &k).is_err() {
                     return -1;
                 }
                 if write_slice(&mut caller, v_out_ptr, v_out_len, &v).is_err() {
+                    return -1;
+                }
+                if caller.data().iter_advance(iter_handle).is_err() {
                     return -1;
                 }
                 1
@@ -291,11 +334,16 @@ pub fn create_host_imports(engine: &Engine) -> Result<Linker<WasmHostContext>, S
              out_ptr: i32,
              out_len: i32|
              -> i32 {
-                let key = read_str(&mut caller, key_ptr, key_len).unwrap_or_default();
+                if out_len < 0 {
+                    return -1;
+                }
+                let Some(key) = read_str(&mut caller, key_ptr, key_len) else {
+                    return -1;
+                };
                 let ctx = caller.data();
                 let value = ctx.config.get(&key).cloned().unwrap_or_default();
                 let bytes = value.as_bytes();
-                if (out_len as usize) < bytes.len() {
+                if (out_len as u32 as usize) < bytes.len() {
                     return -1;
                 }
                 write_slice(&mut caller, out_ptr, out_len, bytes)
@@ -334,8 +382,12 @@ pub fn create_host_imports(engine: &Engine) -> Result<Linker<WasmHostContext>, S
              -> (i32, i32) {
                 const OUT_OFFSET: usize = 0x3000;
                 const OUT_MAX: usize = 0x1000;
-                let method = read_str(&mut caller, method_ptr, method_len).unwrap_or_default();
-                let args = read_str(&mut caller, args_ptr, args_len).unwrap_or_default();
+                let Some(method) = read_str(&mut caller, method_ptr, method_len) else {
+                    return (0, 0);
+                };
+                let Some(args) = read_str(&mut caller, args_ptr, args_len) else {
+                    return (0, 0);
+                };
                 let call = caller.data().node_call.clone();
                 let body = match call {
                     Some(call) => call(&method, &args),
@@ -385,19 +437,50 @@ fn read_str(
     String::from_utf8(bytes).ok()
 }
 
+fn guest_range(ptr: i32, len: i32, mem_len: usize, cap: usize) -> Option<(usize, usize)> {
+    if len < 0 {
+        return None;
+    }
+    if len == 0 {
+        return Some((0, 0));
+    }
+    let len_u = len as u32 as usize;
+    if len_u > cap {
+        return None;
+    }
+    let start = ptr as u32 as usize;
+    let end = start.checked_add(len_u)?;
+    if end > mem_len {
+        return None;
+    }
+    Some((start, end))
+}
+
 fn read_slice(
     caller: &mut wasmtime::Caller<'_, WasmHostContext>,
     ptr: i32,
     len: i32,
 ) -> Option<Vec<u8>> {
-    if len <= 0 {
+    read_slice_capped(caller, ptr, len, MAX_HOST_READ_BYTES)
+}
+
+fn read_slice_capped(
+    caller: &mut wasmtime::Caller<'_, WasmHostContext>,
+    ptr: i32,
+    len: i32,
+    cap: usize,
+) -> Option<Vec<u8>> {
+    if len < 0 {
+        return None;
+    }
+    if len == 0 {
         return Some(vec![]);
     }
-    let ptr_u = ptr as usize;
-    let len_u = len as usize;
     let mem = caller.get_export("memory")?.into_memory()?;
-    let mut buf = vec![0u8; len_u];
-    mem.read(caller, ptr_u, &mut buf).ok()?;
+    let mem_len = mem.data_size(&caller);
+    let (start, end) = guest_range(ptr, len, mem_len, cap)?;
+    let mut buf = vec![0u8; end - start];
+    mem.read(caller, start, &mut buf).ok()?;
     Some(buf)
 }
 
@@ -407,8 +490,10 @@ fn write_slice(
     max_len: i32,
     data: &[u8],
 ) -> Result<(), String> {
-    let ptr_u = ptr as usize;
-    let max = max_len as usize;
+    if max_len < 0 {
+        return Err("negative output length".to_string());
+    }
+    let max = max_len as u32 as usize;
     let to_write = data.len().min(max);
     if to_write == 0 && !data.is_empty() {
         return Err("output buffer too small".to_string());
@@ -420,7 +505,29 @@ fn write_slice(
         .get_export("memory")
         .and_then(Extern::into_memory)
         .ok_or_else(|| "no memory export".to_string())?;
-    mem.write(caller, ptr_u, &data[..to_write])
+    let mem_len = mem.data_size(&caller);
+    let start = ptr as u32 as usize;
+    let end = start
+        .checked_add(to_write)
+        .ok_or_else(|| "output range overflow".to_string())?;
+    if end > mem_len {
+        return Err("output range outside memory".to_string());
+    }
+    mem.write(caller, start, &data[..to_write])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_range_rejects_negative_and_overflow() {
+        assert!(guest_range(0, -1, 64, 32).is_none());
+        assert!(guest_range(60, 8, 64, 32).is_none());
+        assert!(guest_range(0, 33, 64, 32).is_none());
+        assert_eq!(guest_range(4, 8, 64, 32), Some((4, 12)));
+        assert_eq!(guest_range(0, 0, 64, 32), Some((0, 0)));
+    }
 }

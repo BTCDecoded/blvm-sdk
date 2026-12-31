@@ -199,6 +199,11 @@ impl PartiallySignedTransaction {
         signature: Vec<u8>,
     ) -> GovernanceResult<()> {
         // Format: <pubkey_len><pubkey><sig_len><signature>
+        if signature.len() > 255 {
+            return Err(GovernanceError::InvalidInput(
+                "Partial signature longer than 255 bytes".to_string(),
+            ));
+        }
         let mut key = vec![PsbtInputKey::PartialSig as u8];
         key.extend_from_slice(&pubkey);
 
@@ -220,6 +225,11 @@ impl PartiallySignedTransaction {
         key.extend_from_slice(&pubkey);
 
         // Serialize derivation: <master_fp(4)><path_len><path>
+        if derivation.path.len() > 255 {
+            return Err(GovernanceError::InvalidInput(
+                "BIP32 derivation path longer than 255 indexes".to_string(),
+            ));
+        }
         let mut value = Vec::new();
         value.extend_from_slice(&derivation.master_fingerprint);
         value.push(derivation.path.len() as u8);
@@ -322,7 +332,7 @@ impl PartiallySignedTransaction {
 
         // Parse global map
         let (global, new_offset) = deserialize_map(&data[offset..])?;
-        offset += new_offset;
+        offset = checked_end(offset, new_offset, data.len())?;
 
         // Skip separator
         if offset >= data.len() || data[offset] != PSBT_SEPARATOR {
@@ -338,12 +348,14 @@ impl PartiallySignedTransaction {
         })?;
         let input_count = count_tx_inputs(unsigned_tx)?;
         let output_count = count_tx_outputs(unsigned_tx)?;
+        cap_tx_count(input_count, unsigned_tx.len(), "input")?;
+        cap_tx_count(output_count, unsigned_tx.len(), "output")?;
 
         let mut inputs = Vec::with_capacity(input_count);
         for _ in 0..input_count {
             let (input_map, new_offset) = deserialize_map(&data[offset..])?;
             inputs.push(input_map);
-            offset += new_offset;
+            offset = checked_end(offset, new_offset, data.len())?;
             if offset >= data.len() || data[offset] != PSBT_SEPARATOR {
                 return Err(GovernanceError::InvalidInput(
                     "Missing separator after PSBT input map".to_string(),
@@ -356,7 +368,7 @@ impl PartiallySignedTransaction {
         for _ in 0..output_count {
             let (output_map, new_offset) = deserialize_map(&data[offset..])?;
             outputs.push(output_map);
-            offset += new_offset;
+            offset = checked_end(offset, new_offset, data.len())?;
             if offset < data.len() && data[offset] == PSBT_SEPARATOR {
                 offset += 1;
             }
@@ -396,55 +408,88 @@ fn serialize_map(result: &mut Vec<u8>, map: &HashMap<Vec<u8>, Vec<u8>>) -> Gover
     Ok(())
 }
 
+const MAX_PSBT_KEY_LEN: usize = 520;
+const MAX_PSBT_VALUE_LEN: usize = 520_000;
+const MAX_TX_COUNT: usize = 100_000;
+const MAX_WITNESS_ITEMS: usize = 100_000;
+
+fn overflow_err() -> GovernanceError {
+    GovernanceError::InvalidInput("PSBT offset overflow".to_string())
+}
+
+fn checked_end(offset: usize, add: usize, len: usize) -> GovernanceResult<usize> {
+    let end = offset.checked_add(add).ok_or_else(overflow_err)?;
+    if end > len {
+        return Err(GovernanceError::InvalidInput(
+            "PSBT data truncated".to_string(),
+        ));
+    }
+    Ok(end)
+}
+
+fn cap_tx_count(count: usize, remaining: usize, label: &str) -> GovernanceResult<()> {
+    if count > MAX_TX_COUNT || count > remaining {
+        return Err(GovernanceError::InvalidInput(format!(
+            "PSBT {label} count {count} exceeds limit"
+        )));
+    }
+    Ok(())
+}
+
 /// Deserialize a key-value map
 fn deserialize_map(data: &[u8]) -> GovernanceResult<(PsbtRawMap, usize)> {
     let mut map = HashMap::new();
     let mut offset = 0;
+    let mut terminated = false;
 
     while offset < data.len() {
         // Check for end marker
         if data[offset] == 0x00 {
             offset += 1;
+            terminated = true;
             break;
         }
 
         // Read key (S-013: BIP174-style limits to prevent OOM)
-        const MAX_PSBT_KEY_LEN: usize = 520;
-        const MAX_PSBT_VALUE_LEN: usize = 520_000;
         let (key_len, len_offset) = read_compact_size(&data[offset..])?;
-        offset += len_offset;
+        offset = checked_end(offset, len_offset, data.len())?;
         if key_len > MAX_PSBT_KEY_LEN {
             return Err(GovernanceError::InvalidInput(format!(
                 "PSBT key too long: {key_len} bytes (max: {MAX_PSBT_KEY_LEN})"
             )));
         }
 
-        if offset + key_len > data.len() {
-            return Err(GovernanceError::InvalidInput(
-                "Invalid key length".to_string(),
-            ));
-        }
-        let key = data[offset..offset + key_len].to_vec();
-        offset += key_len;
+        let key_end = checked_end(offset, key_len, data.len())
+            .map_err(|_| GovernanceError::InvalidInput("Invalid key length".to_string()))?;
+        let key = data[offset..key_end].to_vec();
+        offset = key_end;
 
         // Read value
         let (value_len, len_offset) = read_compact_size(&data[offset..])?;
-        offset += len_offset;
+        offset = checked_end(offset, len_offset, data.len())?;
         if value_len > MAX_PSBT_VALUE_LEN {
             return Err(GovernanceError::InvalidInput(format!(
                 "PSBT value too long: {value_len} bytes (max: {MAX_PSBT_VALUE_LEN})"
             )));
         }
 
-        if offset + value_len > data.len() {
+        let value_end = checked_end(offset, value_len, data.len())
+            .map_err(|_| GovernanceError::InvalidInput("Invalid value length".to_string()))?;
+        let value = data[offset..value_end].to_vec();
+        offset = value_end;
+
+        if map.contains_key(&key) {
             return Err(GovernanceError::InvalidInput(
-                "Invalid value length".to_string(),
+                "Duplicate PSBT map key".to_string(),
             ));
         }
-        let value = data[offset..offset + value_len].to_vec();
-        offset += value_len;
-
         map.insert(key, value);
+    }
+
+    if !terminated {
+        return Err(GovernanceError::InvalidInput(
+            "PSBT map missing 0x00 terminator".to_string(),
+        ));
     }
 
     Ok((map, offset))
@@ -501,9 +546,12 @@ fn read_compact_size(data: &[u8]) -> GovernanceResult<(usize, usize)> {
                     "Invalid compact size".to_string(),
                 ));
             }
-            let value = u64::from_le_bytes([
+            let raw = u64::from_le_bytes([
                 data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
-            ]) as usize;
+            ]);
+            let value = usize::try_from(raw).map_err(|_| {
+                GovernanceError::InvalidInput("Compact size does not fit in usize".to_string())
+            })?;
             Ok((value, 9))
         }
         _ => Err(GovernanceError::InvalidInput(
@@ -527,6 +575,7 @@ fn count_tx_inputs(unsigned: &[u8]) -> GovernanceResult<usize> {
         ));
     }
     let (count, _) = read_compact_size(&unsigned[4..])?;
+    cap_tx_count(count, unsigned.len(), "input")?;
     Ok(count)
 }
 
@@ -538,24 +587,29 @@ fn count_tx_outputs(unsigned: &[u8]) -> GovernanceResult<usize> {
     }
     let mut offset = 4;
     let (input_count, len) = read_compact_size(&unsigned[offset..])?;
-    offset += len;
+    cap_tx_count(input_count, unsigned.len(), "input")?;
+    offset = checked_end(offset, len, unsigned.len())?;
     for _ in 0..input_count {
-        if offset + 36 > unsigned.len() {
-            return Err(GovernanceError::InvalidInput(
+        offset = checked_end(offset, 36, unsigned.len()).map_err(|_| {
+            GovernanceError::InvalidInput(
                 "Truncated transaction input while counting outputs".to_string(),
-            ));
-        }
-        offset += 36;
+            )
+        })?;
         let (script_len, len) = read_compact_size(&unsigned[offset..])?;
-        offset += len;
-        if offset + script_len + 4 > unsigned.len() {
+        offset = checked_end(offset, len, unsigned.len())?;
+        let script_end = offset
+            .checked_add(script_len)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(overflow_err)?;
+        if script_end > unsigned.len() {
             return Err(GovernanceError::InvalidInput(
                 "Truncated transaction input script while counting outputs".to_string(),
             ));
         }
-        offset += script_len + 4;
+        offset = script_end;
     }
     let (output_count, _) = read_compact_size(&unsigned[offset..])?;
+    cap_tx_count(output_count, unsigned.len(), "output")?;
     Ok(output_count)
 }
 
@@ -570,62 +624,60 @@ fn parse_unsigned_tx(unsigned: &[u8]) -> GovernanceResult<ParsedUnsignedTx> {
         .map_err(|_| GovernanceError::InvalidInput("Invalid version".to_string()))?;
     let mut offset = 4;
     let (input_count, len) = read_compact_size(&unsigned[offset..])?;
-    offset += len;
+    cap_tx_count(input_count, unsigned.len(), "input")?;
+    offset = checked_end(offset, len, unsigned.len())?;
 
     let mut inputs = Vec::with_capacity(input_count);
     let mut input_sequences = Vec::with_capacity(input_count);
     for _ in 0..input_count {
-        if offset + 36 > unsigned.len() {
-            return Err(GovernanceError::InvalidInput(
-                "Truncated transaction input prevout".to_string(),
-            ));
-        }
+        let prevout_end = checked_end(offset, 36, unsigned.len()).map_err(|_| {
+            GovernanceError::InvalidInput("Truncated transaction input prevout".to_string())
+        })?;
         let mut prevout = [0u8; 36];
-        prevout.copy_from_slice(&unsigned[offset..offset + 36]);
-        offset += 36;
+        prevout.copy_from_slice(&unsigned[offset..prevout_end]);
+        offset = prevout_end;
 
         let (script_len, len) = read_compact_size(&unsigned[offset..])?;
-        offset += len;
-        if offset + script_len + 4 > unsigned.len() {
+        offset = checked_end(offset, len, unsigned.len())?;
+        let script_end = offset.checked_add(script_len).ok_or_else(overflow_err)?;
+        let seq_end = script_end.checked_add(4).ok_or_else(overflow_err)?;
+        if seq_end > unsigned.len() {
             return Err(GovernanceError::InvalidInput(
                 "Truncated transaction input script".to_string(),
             ));
         }
-        offset += script_len;
+        offset = script_end;
 
         let mut sequence = [0u8; 4];
-        sequence.copy_from_slice(&unsigned[offset..offset + 4]);
-        offset += 4;
+        sequence.copy_from_slice(&unsigned[offset..seq_end]);
+        offset = seq_end;
         inputs.push(prevout);
         input_sequences.push(sequence);
     }
 
     let (output_count, len) = read_compact_size(&unsigned[offset..])?;
-    offset += len;
+    cap_tx_count(output_count, unsigned.len(), "output")?;
+    offset = checked_end(offset, len, unsigned.len())?;
     let mut outputs = Vec::with_capacity(output_count);
     for _ in 0..output_count {
-        if offset + 8 > unsigned.len() {
-            return Err(GovernanceError::InvalidInput(
-                "Truncated transaction output value".to_string(),
-            ));
-        }
+        let value_end = checked_end(offset, 8, unsigned.len()).map_err(|_| {
+            GovernanceError::InvalidInput("Truncated transaction output value".to_string())
+        })?;
         let mut value = [0u8; 8];
-        value.copy_from_slice(&unsigned[offset..offset + 8]);
-        offset += 8;
+        value.copy_from_slice(&unsigned[offset..value_end]);
+        offset = value_end;
 
         let (script_len, len) = read_compact_size(&unsigned[offset..])?;
-        offset += len;
-        if offset + script_len > unsigned.len() {
-            return Err(GovernanceError::InvalidInput(
-                "Truncated transaction output script".to_string(),
-            ));
-        }
-        let script = unsigned[offset..offset + script_len].to_vec();
-        offset += script_len;
+        offset = checked_end(offset, len, unsigned.len())?;
+        let script_end = checked_end(offset, script_len, unsigned.len()).map_err(|_| {
+            GovernanceError::InvalidInput("Truncated transaction output script".to_string())
+        })?;
+        let script = unsigned[offset..script_end].to_vec();
+        offset = script_end;
         outputs.push((value, script));
     }
 
-    if offset + 4 > unsigned.len() {
+    if checked_end(offset, 4, unsigned.len()).is_err() {
         return Err(GovernanceError::InvalidInput(
             "Truncated transaction locktime".to_string(),
         ));
@@ -645,18 +697,21 @@ fn parse_unsigned_tx(unsigned: &[u8]) -> GovernanceResult<ParsedUnsignedTx> {
 
 fn decode_final_witness_stack(data: &[u8]) -> GovernanceResult<Vec<Vec<u8>>> {
     let (count, len) = read_compact_size(data)?;
-    let mut offset = len;
+    if count > MAX_WITNESS_ITEMS || count > data.len() {
+        return Err(GovernanceError::InvalidInput(format!(
+            "Final script witness count {count} exceeds limit"
+        )));
+    }
+    let mut offset = checked_end(0, len, data.len())?;
     let mut stack = Vec::with_capacity(count);
     for _ in 0..count {
         let (item_len, len2) = read_compact_size(&data[offset..])?;
-        offset += len2;
-        if offset + item_len > data.len() {
-            return Err(GovernanceError::InvalidInput(
-                "Truncated final script witness stack".to_string(),
-            ));
-        }
-        stack.push(data[offset..offset + item_len].to_vec());
-        offset += item_len;
+        offset = checked_end(offset, len2, data.len())?;
+        let item_end = checked_end(offset, item_len, data.len()).map_err(|_| {
+            GovernanceError::InvalidInput("Truncated final script witness stack".to_string())
+        })?;
+        stack.push(data[offset..item_end].to_vec());
+        offset = item_end;
     }
     Ok(stack)
 }
@@ -820,5 +875,49 @@ mod tests {
         let (value, offset) = read_compact_size(&result).unwrap();
         assert_eq!(value, 253);
         assert_eq!(offset, 3);
+    }
+
+    #[test]
+    fn huge_witness_count_returns_err() {
+        let raw = {
+            let mut data = Vec::new();
+            // compact size 0xfe + u32::MAX
+            data.push(0xfe);
+            data.extend_from_slice(&u32::MAX.to_le_bytes());
+            data
+        };
+        let err = decode_final_witness_stack(&raw).unwrap_err();
+        assert!(err.to_string().contains("exceeds limit"));
+    }
+
+    #[test]
+    fn overflowing_script_len_returns_err() {
+        let mut unsigned = vec![0x01, 0x00, 0x00, 0x00, 0x01];
+        unsigned.extend_from_slice(&[0u8; 36]);
+        unsigned.push(0xfe);
+        unsigned.extend_from_slice(&u32::MAX.to_le_bytes());
+        unsigned.extend_from_slice(&[0u8; 4]);
+        let err = count_tx_outputs(&unsigned).unwrap_err();
+        assert!(
+            err.to_string().contains("overflow") || err.to_string().contains("Truncated"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_map_keys_fail() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[0x01, 0x00, 0x01, 0x01]);
+        data.extend_from_slice(&[0x01, 0x00, 0x01, 0x02]);
+        data.push(0x00);
+        let err = deserialize_map(&data).unwrap_err();
+        assert!(err.to_string().contains("Duplicate"));
+    }
+
+    #[test]
+    fn truncated_map_without_terminator_fails() {
+        let data = [0x01, 0x00, 0x01, 0x01];
+        let err = deserialize_map(&data).unwrap_err();
+        assert!(err.to_string().contains("terminator"));
     }
 }

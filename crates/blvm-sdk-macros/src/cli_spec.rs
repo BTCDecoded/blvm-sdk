@@ -93,7 +93,7 @@ pub fn generate_spec_code(item: &ItemImpl, cli_name: &str) -> TokenStream {
                                     })
                                     .unwrap_or(quote! { None });
                                 let required = !is_option_type(&pt.ty);
-                                let takes_value = true;
+                                let takes_value = !is_bool_type(&pt.ty);
                                 Some(quote! {
                                     blvm_node::module::ipc::protocol::CliArgSpec {
                                         name: #name.to_string(),
@@ -261,13 +261,14 @@ pub fn generate_dispatch_cli(item: &ItemImpl) -> Option<TokenStream> {
                                 quote! { Some(#lit.to_string()) }
                             })
                             .unwrap_or(quote! { None });
+                        let takes_value = !is_bool_type(ty);
                         let spec = quote! {
                             blvm_node::module::ipc::protocol::CliArgSpec {
                                 name: #name.to_string(),
                                 long_name: #long_name,
                                 short_name: #short_name,
                                 required: Some(!#is_opt),
-                                takes_value: Some(true),
+                                takes_value: Some(#takes_value),
                                 default: #default,
                             }
                         };
@@ -371,6 +372,25 @@ fn to_title_case(s: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn is_bool_type(ty: &Type) -> bool {
+    if let Type::Path(tp) = ty {
+        let segs = &tp.path.segments;
+        if let Some(last) = segs.last() {
+            if last.ident == "bool" {
+                return true;
+            }
+            if last.ident == "Option" {
+                if let syn::PathArguments::AngleBracketed(args) = &last.arguments {
+                    if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
+                        return is_bool_type(inner);
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_option_type(ty: &Type) -> bool {

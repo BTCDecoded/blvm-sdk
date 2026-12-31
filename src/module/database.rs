@@ -253,19 +253,64 @@ pub fn run_migrations_down(
 
     let mut to_rollback: Vec<_> = migrations
         .iter()
-        .filter(|(v, _, d)| *v > target_version && *v <= current && d.is_some())
+        .filter(|(v, _, _)| *v > target_version && *v <= current)
         .copied()
         .collect();
     to_rollback.sort_by_key(|(v, _, _)| std::cmp::Reverse(*v));
 
-    for (version, _up, down) in to_rollback {
-        if let Some(down_fn) = down {
-            down_fn(&ctx)?;
-        } else {
+    let remaining_versions: Vec<u32> = to_rollback.iter().map(|(version, _, _)| *version).collect();
+    for (index, (version, _up, down)) in to_rollback.iter().enumerate() {
+        let Some(down_fn) = down else {
             anyhow::bail!("Migration version {version} has no down function");
-        }
+        };
+        down_fn(&ctx)?;
+        let remaining = remaining_versions
+            .get(index + 1)
+            .copied()
+            .unwrap_or(target_version);
+        ctx.put(SCHEMA_VERSION_KEY, remaining.to_string().as_bytes())?;
     }
 
     ctx.put(SCHEMA_VERSION_KEY, target_version.to_string().as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn up_v1(ctx: &MigrationContext) -> Result<()> {
+        ctx.put(b"v1", b"1")
+    }
+
+    fn up_v2(ctx: &MigrationContext) -> Result<()> {
+        ctx.put(b"v2", b"2")
+    }
+
+    fn down_v1(ctx: &MigrationContext) -> Result<()> {
+        ctx.delete(b"v1")
+    }
+
+    fn schema_version(db: &Arc<dyn Database>) -> u32 {
+        let tree = db.open_tree("schema").unwrap();
+        tree.get(SCHEMA_VERSION_KEY)
+            .unwrap()
+            .and_then(|v| String::from_utf8(v).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn rollback_without_down_leaves_schema_version() {
+        let temp = TempDir::new().unwrap();
+        let db = open_module_db(temp.path()).unwrap();
+        run_migrations_with_down(&db, &[(1, up_v1, Some(down_v1)), (2, up_v2, None)]).unwrap();
+        assert_eq!(schema_version(&db), 2);
+
+        let err = run_migrations_down(&db, &[(1, up_v1, Some(down_v1)), (2, up_v2, None)], 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("no down function"));
+        assert_eq!(schema_version(&db), 2);
+    }
 }

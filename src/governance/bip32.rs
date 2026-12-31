@@ -16,7 +16,7 @@ use sha2::Sha512;
 type HmacSha512 = Hmac<Sha512>;
 
 /// Extended private key (xprv)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExtendedPrivateKey {
     pub depth: u8,
     pub parent_fingerprint: [u8; 4],
@@ -24,6 +24,18 @@ pub struct ExtendedPrivateKey {
     pub chain_code: [u8; 32],
     /// Raw 32-byte secret scalar.
     pub private_key: [u8; 32],
+}
+
+impl std::fmt::Debug for ExtendedPrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtendedPrivateKey")
+            .field("depth", &self.depth)
+            .field("parent_fingerprint", &self.parent_fingerprint)
+            .field("child_number", &self.child_number)
+            .field("chain_code", &"[redacted]")
+            .field("private_key", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Extended public key (xpub)
@@ -135,6 +147,11 @@ pub fn derive_child_private(
     parent: &ExtendedPrivateKey,
     child_number: u32,
 ) -> GovernanceResult<(ExtendedPrivateKey, ExtendedPublicKey)> {
+    if parent.depth == 255 {
+        return Err(GovernanceError::InvalidInput(
+            "BIP32 depth cannot exceed 255".to_string(),
+        ));
+    }
     let is_hardened = child_number >= 0x80000000;
     let parent_sec = scalar_from_b32(&parent.private_key)
         .ok_or_else(|| GovernanceError::InvalidKey("Invalid parent private key".to_string()))?;
@@ -190,6 +207,11 @@ pub fn derive_child_public(
     parent: &ExtendedPublicKey,
     child_number: u32,
 ) -> GovernanceResult<ExtendedPublicKey> {
+    if parent.depth == 255 {
+        return Err(GovernanceError::InvalidInput(
+            "BIP32 depth cannot exceed 255".to_string(),
+        ));
+    }
     if child_number >= 0x80000000 {
         return Err(GovernanceError::InvalidInput(
             "Hardened derivation requires private key".to_string(),

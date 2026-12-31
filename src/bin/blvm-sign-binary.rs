@@ -142,7 +142,9 @@ fn sign_target(args: &Args) -> Result<SignResult, Box<dyn std::error::Error>> {
             sign_checksums(&keypair, file, version.as_deref())
         }
     }
-    .and_then(|result| {
+    .and_then(|mut result| {
+        result.metadata["signer"] =
+            serde_json::Value::String(hex::encode(keypair.public_key().to_bytes()));
         // Save signature to file
         save_signature(&result, &args.output)?;
         Ok(result)
@@ -326,7 +328,11 @@ fn save_signature(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let signature_data = serde_json::json!({
         "signature": hex::encode(result.signature.to_bytes()),
-        "signer": hex::encode(result.metadata.get("signer").and_then(|s| s.as_str()).unwrap_or("unknown")),
+        "signer": result
+            .metadata
+            .get("signer")
+            .and_then(|s| s.as_str())
+            .unwrap_or(""),
         "file_path": result.file_path,
         "file_hash": result.file_hash,
         "metadata": result.metadata,
