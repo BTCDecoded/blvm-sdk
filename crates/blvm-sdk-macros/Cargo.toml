@@ -1,6 +1,6 @@
 [package]
 name = "blvm-sdk-macros"
-version = "0.1.36"
+version = "0.1.37"
 edition = "2021"
 description = "Procedural macros for BLVM SDK CLI module system"
 license = "MIT"
