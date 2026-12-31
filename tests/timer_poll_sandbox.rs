@@ -34,7 +34,7 @@ async fn upstream_poll_example_runs_in_the_module_sandbox() {
     };
     let service = TimerService::spawn(config, std::collections::HashMap::new());
     api.set_timer_service(service.clone());
-    let mut server = ModuleIpcServer::new(&socket).with_timer_service(service.clone());
+    let server = ModuleIpcServer::new(&socket).with_timer_service(service.clone());
     let ipc = server.handle();
     service
         .set_transport(Arc::new(IpcTimerTransport::new(ipc.clone())))
