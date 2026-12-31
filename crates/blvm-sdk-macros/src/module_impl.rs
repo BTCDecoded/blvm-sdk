@@ -369,7 +369,7 @@ fn build_handler_call(
         .collect();
 
     quote! {
-        if let blvm_node::module::ipc::protocol::EventPayload::#ev_ident { #(#field_idents),* } = &event.payload {
+        if let blvm_node::module::ipc::protocol::EventPayload::#ev_ident { #(#field_idents),*, .. } = &event.payload {
             self.#method_ident(#(#call_args),*).await?;
         }
     }

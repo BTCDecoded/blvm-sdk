@@ -35,7 +35,7 @@ thiserror = "=1.0.69"
 hex = "=0.4.3"
 base64 = "=0.22"
 
-# Random number generation. 0.8.5 is RUSTSEC-2026-0097.
+# Random number generation. 0.8.6 is the patched 0.8 release for RUSTSEC-2026-0097.
 rand = "=0.8.6"
 
 # Date/time
