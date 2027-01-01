@@ -7,6 +7,12 @@ use wasmtime::{Engine, StoreLimits, StoreLimitsBuilder};
 pub(crate) const DEFAULT_MAX_LINEAR_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 /// Default fuel granted before each guest entry (`dispatch_*`, exported getters).
 pub(crate) const DEFAULT_FUEL_PER_INVOCATION: u64 = 50_000_000;
+/// Hard ceilings. Operator config may raise the defaults, but not past these.
+pub(crate) const MAX_LINEAR_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_FUEL_PER_INVOCATION: u64 = 500_000_000;
+pub(crate) const MAX_INSTANCES: usize = 32;
+pub(crate) const MAX_TABLES: usize = 256;
+pub(crate) const MAX_MEMORIES: usize = 16;
 
 pub(crate) fn wasm_engine_with_fuel() -> Result<Engine, wasmtime::Error> {
     let mut cfg = wasmtime::Config::new();
@@ -16,10 +22,17 @@ pub(crate) fn wasm_engine_with_fuel() -> Result<Engine, wasmtime::Error> {
 
 pub(crate) fn store_limits(config: &HashMap<String, String>) -> StoreLimits {
     let max_mem = parse_usize(config.get("wasm_max_linear_memory_bytes"))
-        .unwrap_or(DEFAULT_MAX_LINEAR_MEMORY_BYTES);
-    let instances = parse_usize(config.get("wasm_max_instances")).unwrap_or(8);
-    let tables = parse_usize(config.get("wasm_max_tables")).unwrap_or(64);
-    let memories = parse_usize(config.get("wasm_max_memories")).unwrap_or(4);
+        .unwrap_or(DEFAULT_MAX_LINEAR_MEMORY_BYTES)
+        .min(MAX_LINEAR_MEMORY_BYTES);
+    let instances = parse_usize(config.get("wasm_max_instances"))
+        .unwrap_or(8)
+        .min(MAX_INSTANCES);
+    let tables = parse_usize(config.get("wasm_max_tables"))
+        .unwrap_or(64)
+        .min(MAX_TABLES);
+    let memories = parse_usize(config.get("wasm_max_memories"))
+        .unwrap_or(4)
+        .min(MAX_MEMORIES);
     StoreLimitsBuilder::new()
         .memory_size(max_mem)
         .instances(instances)
@@ -29,7 +42,9 @@ pub(crate) fn store_limits(config: &HashMap<String, String>) -> StoreLimits {
 }
 
 pub(crate) fn fuel_per_invocation(config: &HashMap<String, String>) -> u64 {
-    parse_u64(config.get("wasm_fuel_per_invocation")).unwrap_or(DEFAULT_FUEL_PER_INVOCATION)
+    parse_u64(config.get("wasm_fuel_per_invocation"))
+        .unwrap_or(DEFAULT_FUEL_PER_INVOCATION)
+        .min(MAX_FUEL_PER_INVOCATION)
 }
 
 fn parse_usize(v: Option<&String>) -> Option<usize> {
@@ -43,7 +58,7 @@ fn parse_u64(v: Option<&String>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmtime::{Engine, Linker, Module, Store};
+    use wasmtime::{Engine, Linker, Module, ResourceLimiter, Store};
 
     #[test]
     fn fuel_exhausts_on_infinite_loop() {
@@ -63,6 +78,34 @@ mod tests {
             spin.call(&mut store, ()).is_err(),
             "expected trap when fuel exhausted"
         );
+    }
+
+    #[test]
+    fn oversized_config_is_clamped_to_the_hard_ceiling() {
+        let mut config = HashMap::new();
+        config.insert(
+            "wasm_max_linear_memory_bytes".to_string(),
+            (MAX_LINEAR_MEMORY_BYTES + 1).to_string(),
+        );
+        config.insert(
+            "wasm_fuel_per_invocation".to_string(),
+            (MAX_FUEL_PER_INVOCATION + 1).to_string(),
+        );
+        config.insert("wasm_max_instances".to_string(), "999".to_string());
+        config.insert("wasm_max_tables".to_string(), "999".to_string());
+        config.insert("wasm_max_memories".to_string(), "999".to_string());
+        let mut limits = store_limits(&config);
+        assert!(
+            limits
+                .memory_growing(0, MAX_LINEAR_MEMORY_BYTES, None)
+                .unwrap()
+        );
+        assert!(
+            !limits
+                .memory_growing(0, MAX_LINEAR_MEMORY_BYTES + 1, None)
+                .unwrap()
+        );
+        assert_eq!(fuel_per_invocation(&config), MAX_FUEL_PER_INVOCATION);
     }
 
     #[test]
