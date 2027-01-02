@@ -15,8 +15,11 @@ type PsbtRawMap = HashMap<Vec<u8>, Vec<u8>>;
 /// PSBT magic bytes: 0x70736274 ("psbt")
 pub const PSBT_MAGIC: [u8; 4] = [0x70, 0x73, 0x62, 0x74];
 
-/// PSBT separator: 0xff
+/// Fifth magic byte of a BIP174 PSBT (`0xff`). Maps themselves end at `0x00`.
 pub const PSBT_SEPARATOR: u8 = 0xff;
+
+/// BIP174 map terminator.
+pub const PSBT_MAP_TERMINATOR: u8 = 0x00;
 
 /// PSBT global map key types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -302,19 +305,14 @@ impl PartiallySignedTransaction {
         // Global map
         serialize_map(&mut result, &self.global)?;
 
-        // Separator between global and inputs
-        result.push(PSBT_SEPARATOR);
-
         // Input maps
         for input_map in &self.inputs {
             serialize_map(&mut result, input_map)?;
-            result.push(PSBT_SEPARATOR);
         }
 
         // Output maps
         for output_map in &self.outputs {
             serialize_map(&mut result, output_map)?;
-            result.push(PSBT_SEPARATOR);
         }
 
         Ok(result)
@@ -334,14 +332,6 @@ impl PartiallySignedTransaction {
         let (global, new_offset) = deserialize_map(&data[offset..])?;
         offset = checked_end(offset, new_offset, data.len())?;
 
-        // Skip separator
-        if offset >= data.len() || data[offset] != PSBT_SEPARATOR {
-            return Err(GovernanceError::InvalidInput(
-                "Missing separator after global map".to_string(),
-            ));
-        }
-        offset += 1;
-
         let unsigned_tx_key = vec![PsbtGlobalKey::UnsignedTx as u8];
         let unsigned_tx = global.get(&unsigned_tx_key).ok_or_else(|| {
             GovernanceError::InvalidInput("Missing unsigned transaction in PSBT".to_string())
@@ -356,12 +346,6 @@ impl PartiallySignedTransaction {
             let (input_map, new_offset) = deserialize_map(&data[offset..])?;
             inputs.push(input_map);
             offset = checked_end(offset, new_offset, data.len())?;
-            if offset >= data.len() || data[offset] != PSBT_SEPARATOR {
-                return Err(GovernanceError::InvalidInput(
-                    "Missing separator after PSBT input map".to_string(),
-                ));
-            }
-            offset += 1;
         }
 
         let mut outputs = Vec::with_capacity(output_count);
@@ -369,9 +353,12 @@ impl PartiallySignedTransaction {
             let (output_map, new_offset) = deserialize_map(&data[offset..])?;
             outputs.push(output_map);
             offset = checked_end(offset, new_offset, data.len())?;
-            if offset < data.len() && data[offset] == PSBT_SEPARATOR {
-                offset += 1;
-            }
+        }
+
+        if offset != data.len() {
+            return Err(GovernanceError::InvalidInput(
+                "Trailing bytes after PSBT maps".to_string(),
+            ));
         }
 
         // Extract version

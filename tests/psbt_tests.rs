@@ -4,8 +4,8 @@
 //! Specification: https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki
 
 use blvm_sdk::governance::psbt::{
-    Bip32Derivation, PSBT_MAGIC, PSBT_SEPARATOR, PartialSignature, PartiallySignedTransaction,
-    PsbtGlobalKey, PsbtInputKey, PsbtOutputKey, SighashType,
+    Bip32Derivation, PSBT_MAGIC, PSBT_MAP_TERMINATOR, PSBT_SEPARATOR, PartialSignature,
+    PartiallySignedTransaction, PsbtGlobalKey, PsbtInputKey, PsbtOutputKey, SighashType,
 };
 
 /// Test helper: Create a minimal unsigned transaction (mock)
@@ -78,6 +78,7 @@ fn test_psbt_magic_bytes() {
 fn test_psbt_separator() {
     // Test PSBT separator constant
     assert_eq!(PSBT_SEPARATOR, 0xff);
+    assert_eq!(PSBT_MAP_TERMINATOR, 0x00);
 }
 
 // ============================================================================
@@ -496,4 +497,38 @@ fn test_psbt_serialize_deserialize_preserves_input_output_counts() {
     let decoded = PartiallySignedTransaction::deserialize(&bytes).unwrap();
     assert_eq!(decoded.inputs.len(), 1);
     assert_eq!(decoded.outputs.len(), 1);
+}
+
+#[test]
+fn test_psbt_bip174_maps_are_not_separated_by_0xff() {
+    let unsigned_tx = create_mock_unsigned_tx();
+    let psbt = PartiallySignedTransaction::new(&unsigned_tx).unwrap();
+    let bytes = psbt.serialize().unwrap();
+    assert_eq!(&bytes[..4], &PSBT_MAGIC);
+    assert_eq!(bytes[4], PSBT_SEPARATOR);
+    // After the magic, maps end at 0x00. An extra 0xff separator is the old bug.
+    assert_ne!(bytes.last().copied(), Some(PSBT_SEPARATOR));
+
+    // Hand-built BIP174: magic, global unsigned-tx map, one input map, one output map.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&PSBT_MAGIC);
+    raw.push(PSBT_SEPARATOR);
+    raw.push(0x01); // key len
+    raw.push(PsbtGlobalKey::UnsignedTx as u8);
+    raw.push(unsigned_tx.len() as u8);
+    raw.extend_from_slice(&unsigned_tx);
+    raw.push(PSBT_MAP_TERMINATOR);
+    raw.push(PSBT_MAP_TERMINATOR); // input
+    raw.push(PSBT_MAP_TERMINATOR); // output
+    let decoded = PartiallySignedTransaction::deserialize(&raw).expect("bip174");
+    assert_eq!(decoded.inputs.len(), 1);
+    assert_eq!(decoded.outputs.len(), 1);
+
+    let mut trailing = raw.clone();
+    trailing.push(PSBT_SEPARATOR);
+    let err = PartiallySignedTransaction::deserialize(&trailing).unwrap_err();
+    assert!(
+        err.to_string().contains("Trailing bytes"),
+        "extra 0xff after the maps must be rejected: {err}"
+    );
 }
