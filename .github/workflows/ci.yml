@@ -943,7 +943,8 @@ jobs:
           fi
           git commit -m "Bump version to ${VERSION} for release [skip ci]"
           if [ -z "${{ secrets.REPO_ACCESS_TOKEN }}" ]; then
-            echo "::warning::REPO_ACCESS_TOKEN is not set. Version ${VERSION} was published and not recorded."
+            echo "::error::REPO_ACCESS_TOKEN is not set. Version ${VERSION} was published and not recorded."
+            exit 1
           else
             git config --local --unset-all 'http.https://github.com/.extraheader' 2>/dev/null || true
             git remote set-url origin "https://x-access-token:${{ secrets.REPO_ACCESS_TOKEN }}@github.com/${{ github.repository }}.git"
@@ -952,9 +953,45 @@ jobs:
             export RELEASE_BRANCH BASE
             export VERSION="${VERSION}"
             export REPO_ACCESS_TOKEN="${{ secrets.REPO_ACCESS_TOKEN }}"
-            export RELEASE_BUMP_FAIL=0
-            if ! git push origin "HEAD:${RELEASE_BRANCH}"; then
-              echo "::warning::Could not push ${RELEASE_BRANCH}. Version ${VERSION} was published and not recorded."
+            export RELEASE_BUMP_FAIL=1
+            git fetch origin "${BASE}"
+            MAIN_VERSION=$(git show "origin/${BASE}:Cargo.toml" | awk '/^\[package\]/{p=1; next} p && /^\[/{exit} p && /^version = /{gsub(/"/, "", $3); print $3; exit}')
+            if [ "$(printf '%s\n' "${VERSION}" "${MAIN_VERSION}" | sort -V | tail -n 1)" = "${MAIN_VERSION}" ] && [ "${MAIN_VERSION}" != "${VERSION}" ]; then
+              echo "Main is already at ${MAIN_VERSION}, past ${VERSION}. Closing any leftover bump pull request."
+              python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          token = os.environ["REPO_ACCESS_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner = repo.split("/", 1)[0]
+          branch = os.environ["RELEASE_BRANCH"]
+          base = os.environ["BASE"]
+          list_url = f"https://api.github.com/repos/{repo}/pulls?head={owner}:{branch}&base={base}&state=open"
+          request = urllib.request.Request(list_url)
+          request.add_header("Authorization", f"Bearer {token}")
+          request.add_header("Accept", "application/vnd.github+json")
+          with urllib.request.urlopen(request) as response:
+              pulls = json.loads(response.read().decode())
+          for pull in pulls:
+              close = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/pulls/{pull['number']}",
+                  data=json.dumps({"state": "closed"}).encode(),
+                  method="PATCH",
+              )
+              close.add_header("Authorization", f"Bearer {token}")
+              close.add_header("Accept", "application/vnd.github+json")
+              close.add_header("Content-Type", "application/json")
+              urllib.request.urlopen(close).read()
+              print(f"Closed stale bump pull request #{pull['number']}.")
+          PY
+              exit 0
+            fi
+            if ! git rebase "origin/${BASE}"; then
+              echo "::error::Could not rebase the version bump for ${VERSION} onto ${BASE}."
+              exit 1
+            fi
+            if ! git push --force-with-lease origin "HEAD:${RELEASE_BRANCH}"; then
+              echo "::error::Could not push ${RELEASE_BRANCH}. Version ${VERSION} was published and not recorded."
+              exit 1
             else
             python3 - <<'PY'
           import json, os, sys, time, urllib.error, urllib.request
@@ -1020,6 +1057,7 @@ jobs:
                   fail(f"Could not open the pull request for {version} (HTTP {status}).")
                   sys.exit(0)
           merged = False
+          last_message = ""
           for _ in range(6):
               status, body = call(
                   "PUT",
@@ -1029,10 +1067,11 @@ jobs:
               if status == 200 and isinstance(body, dict) and body.get("merged"):
                   merged = True
                   break
+              last_message = body.get("message", "") if isinstance(body, dict) else ""
               time.sleep(5)
           if not merged:
-              fail(f"Pull request #{number} for {version} was not merged.")
-              sys.exit(0)
+              fail(f"Pull request #{number} for {version} was not merged. {last_message}")
+              sys.exit(1)
           print(f"Recorded {version} on {base} through pull request #{number}.")
           PY
             git push origin --delete "${RELEASE_BRANCH}" || true
